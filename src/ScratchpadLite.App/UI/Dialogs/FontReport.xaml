@@ -81,16 +81,28 @@
         </DataGrid>
 
         <DockPanel Grid.Row="2" Margin="0,10,0,0">
-            <TextBlock x:Name="Hint"
-                       DockPanel.Dock="Left"
-                       VerticalAlignment="Center"
-                       Opacity="0.7"
-                       TextTrimming="CharacterEllipsis" />
+            <!-- Two TextBlocks, because one was both the font folder's path and
+                 the status line: after "Copied." or an error the path the user
+                 opened the window for was gone until they reopened it
+                 (IA-085). -->
+            <StackPanel DockPanel.Dock="Left" VerticalAlignment="Center">
+                <TextBlock x:Name="Hint"
+                           Opacity="0.7"
+                           TextTrimming="CharacterEllipsis" />
+
+                <TextBlock x:Name="StatusLine"
+                           Opacity="0.7"
+                           TextTrimming="CharacterEllipsis" />
+            </StackPanel>
 
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                 <Button Content="Open Font Folder" MinWidth="130" Margin="0,0,8,0" Click="OnOpenFolder" />
                 <Button Content="Copy to Clipboard" MinWidth="130" Margin="0,0,8,0" Click="OnCopy" />
-                <Button Content="Close" MinWidth="80" IsCancel="True" IsDefault="True" Click="OnClose" />
+                <!-- One mechanism, not two (IA-138): IsCancel closes the dialog and sets
+                     DialogResult, so the Click handler that also called Close() was a
+                     second path to the same action. Enter still works through IsDefault,
+                     which falls through to IsCancel with no handler in the way. -->
+                <Button Content="Close" MinWidth="80" IsCancel="True" IsDefault="True" />
             </StackPanel>
         </DockPanel>
     </Grid>

@@ -23,7 +23,13 @@ public partial class RecoveryDialog : Window
 {
     private readonly List<(CheckBox Box, Recovery.Leftover Leftover)> _rows = [];
 
-    public RecoveryDialog() => InitializeComponent();
+    public RecoveryDialog()
+    {
+        InitializeComponent();
+
+        // The XAML MaxHeight is a constant; the screen is not (IA-088).
+        DialogFit.ToWorkArea(this);
+    }
 
     internal enum Answer
     {
@@ -109,7 +115,27 @@ public partial class RecoveryDialog : Window
         return panel;
     }
 
-    private void OnRestore(object sender, RoutedEventArgs e) => DialogResult = ChooseRestore();
+    private void OnRestore(object sender, RoutedEventArgs e)
+    {
+        if (ChooseRestore())
+        {
+            DialogResult = true;
+
+            return;
+        }
+
+        // Nothing ticked. Setting DialogResult here would close the dialog, so
+        // pressing Restore with no boxes ticked shut the window and restored
+        // nothing, with no word about why - and the documents are still sitting
+        // there waiting to be chosen. Say so and stay open instead; Later and
+        // Discard are both still available.
+        MessageBox.Show(
+            this,
+            "Tick the documents to restore first, or choose Later to be asked again next time.",
+            "Recover Documents",
+            MessageBoxButton.OK,
+            MessageBoxImage.Information);
+    }
 
     /// <summary>
     /// Takes the ticked rows (Restore) or all of them (Restore All).

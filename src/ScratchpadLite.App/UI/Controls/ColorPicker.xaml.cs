@@ -15,13 +15,28 @@ public partial class ColorPicker : UserControl
 {
     private const int MaxRecent = 10;
 
-    private static readonly List<Swatch> RecentColors = [];
+    /// <summary>
+    /// The recently used colours, per picker and observable.
+    /// </summary>
+    /// <remarks>
+    /// This was one static List shared by all three pickers - text colour,
+    /// highlight and cell shading - with two consequences (IA-076). A
+    /// highlight turned up in the text-colour picker's Recent row, where it is
+    /// not the same kind of colour; and because an ItemsControl over a plain
+    /// List does not observe mutation, only the instance that made the choice
+    /// re-bound itself and the other two went on showing stale contents.
+    /// <para>
+    /// Per instance now, so the three lists cannot mix, and an
+    /// ObservableCollection so the control is told without a re-bind.
+    /// </para>
+    /// </remarks>
+    private readonly System.Collections.ObjectModel.ObservableCollection<Swatch> _recentColors = [];
 
     public ColorPicker()
     {
         InitializeComponent();
         Palette.ItemsSource = StandardPalette;
-        Recent.ItemsSource = RecentColors;
+        Recent.ItemsSource = _recentColors;
     }
 
     /// <summary>
@@ -45,8 +60,15 @@ public partial class ColorPicker : UserControl
     }
 
     /// <summary>Shows the colour currently in force under the button.</summary>
+    /// <remarks>
+    /// Calling this is also what makes the swatch appear: it is collapsed
+    /// otherwise, so a picker that cannot say what colour is in force does not
+    /// show an indicator that never indicates (IA-077).
+    /// </remarks>
     internal void ShowCurrent(Color? color)
     {
+        CurrentSwatch.Visibility = Visibility.Visible;
+
         if (color is { } value)
         {
             var brush = new SolidColorBrush(value);
@@ -126,17 +148,22 @@ public partial class ColorPicker : UserControl
 
     private void RememberRecent(Color color)
     {
-        RecentColors.RemoveAll(s => s.Color == color);
-        RecentColors.Insert(0, new Swatch(color.ToString(CultureInfo.InvariantCulture), color));
-
-        if (RecentColors.Count > MaxRecent)
+        for (var i = _recentColors.Count - 1; i >= 0; i--)
         {
-            RecentColors.RemoveRange(MaxRecent, RecentColors.Count - MaxRecent);
+            if (_recentColors[i].Color == color)
+            {
+                _recentColors.RemoveAt(i);
+            }
         }
 
-        // ItemsControl is bound to a plain List, so it needs telling.
-        Recent.ItemsSource = null;
-        Recent.ItemsSource = RecentColors;
+        _recentColors.Insert(0, new Swatch(color.ToString(CultureInfo.InvariantCulture), color));
+
+        while (_recentColors.Count > MaxRecent)
+        {
+            _recentColors.RemoveAt(_recentColors.Count - 1);
+        }
+
+        // No re-bind: an ObservableCollection tells the control itself.
     }
 
     /// <summary>One colour in the palette.</summary>

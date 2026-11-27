@@ -43,7 +43,19 @@ public static class CharStringConverter
 
         public List<Step> Steps { get; init; } = [];
 
+        /// <summary>
+        /// How many times the interpreter gave up part-way through this glyph.
+        /// Zero for a glyph that was read whole. See State.Problems (IA-206).
+        /// </summary>
+        public int Problems { get; init; }
+
         /// <summary>True when the glyph has no outline - a space, say.</summary>
+        /// <remarks>
+        /// No caller anywhere, tests included. Kept because an outline with no
+        /// steps is a real and meaningful case - a space - and a reader asking
+        /// "is this glyph blank" should find the answer here rather than write
+        /// Steps.Count == 0 again; but nothing covers it (IA-122).
+        /// </remarks>
         public bool IsBlank => Steps.Count == 0;
     }
 
@@ -55,7 +67,19 @@ public static class CharStringConverter
     /// interpreted comes back as whatever was drawn before the trouble, which
     /// is better than losing the whole font for one bad glyph.
     /// </remarks>
-    public static Outline Convert(Type1Parser.Font font, string glyphName)
+    public static Outline Convert(Type1Parser.Font font, string glyphName) =>
+        Convert(font, glyphName, 0);
+
+    /// <remarks>
+    /// <paramref name="seacDepth"/> carries the accented-character nesting depth
+    /// ACROSS this static call. Without it the guard in <c>Seac</c> tests an
+    /// instance field that a fresh <c>State</c> has just zeroed, so it can never
+    /// fire and a charstring whose seac names itself recurses until the process
+    /// dies - uncatchably, because a StackOverflowException unwinds nothing.
+    /// Type 1 (Section 6.6.4) does not permit a nested seac, so anything above
+    /// zero is already malformed.
+    /// </remarks>
+    private static Outline Convert(Type1Parser.Font font, string glyphName, int seacDepth)
     {
         ArgumentNullException.ThrowIfNull(font);
 
@@ -64,8 +88,9 @@ public static class CharStringConverter
             return new Outline();
         }
 
-        var state = new State(font);
+        var state = new State(font, seacDepth);
         state.Run(charString, 0);
+        state.FinishFlex();
         state.ClosePath();
 
         return new Outline
@@ -73,12 +98,22 @@ public static class CharStringConverter
             Width = state.Width,
             LeftSideBearing = state.LeftSideBearing,
             Steps = state.Steps,
+            Problems = state.Problems,
         };
     }
 
     /// <summary>The interpreter's working state.</summary>
-    private sealed class State(Type1Parser.Font font)
+    private sealed class State(Type1Parser.Font font, int seacDepth = 0)
     {
+        /// <summary>
+        /// The most operands Type 1 allows on the stack (Section 6.1).
+        /// </summary>
+        /// <remarks>
+        /// The file named this limit in a comment and did not enforce it. It is
+        /// the upper bound on any operand count a charstring declares.
+        /// </remarks>
+        private const int MaxOperands = 24;
+
         private readonly List<double> _stack = new(48);
         private readonly List<double> _psStack = new(8);
         private readonly List<double> _flexPoints = new(16);
@@ -87,8 +122,9 @@ public static class CharStringConverter
         private double _y;
         private bool _inFlex;
         private bool _open;
+        private bool _stopped;
         private int _operations;
-        private double _seacDepth;
+        private int _seacDepth = seacDepth;
 
         internal double Width { get; private set; }
 
@@ -96,19 +132,49 @@ public static class CharStringConverter
 
         internal List<Step> Steps { get; } = [];
 
+        /// <summary>
+        /// How many times this glyph was abandoned part-way: a depth or fuel
+        /// bail-out, a truncated operand, an unknown operator, a malformed
+        /// flex, an unresolvable seac.
+        /// </summary>
+        /// <remarks>
+        /// Ten such paths used to return or break with no record at all, so a
+        /// font whose charstrings are truncated mid-operand produced partially
+        /// wrong glyphs and a Font Report that said it converted (IA-206).
+        /// That is the worst of the three outcomes: a clear failure sends the
+        /// user looking for a better copy, a correct conversion is fine, and a
+        /// silent partial conversion is a bug they will blame on the editor.
+        /// Carrying on is still right - losing a whole font for one bad glyph
+        /// would be worse - but staying quiet about it was the defect.
+        /// </remarks>
+        internal int Problems { get; private set; }
+
+        private bool Trouble()
+        {
+            Problems++;
+            return true;
+        }
+
         internal void Run(byte[] code, int depth)
         {
             if (depth > MaxCallDepth)
             {
+                Problems++;
                 return;
             }
 
             var i = 0;
 
-            while (i < code.Length)
+            // _stopped, not just return: an endchar or a seac inside a subroutine
+            // ends the CHARACTER, and returning only unwound one invocation -
+            // the caller's loop carried on interpreting whatever followed the
+            // callsubr as drawing commands, and for seac it drew on top of the
+            // composite that had just been rebuilt (IA-201).
+            while (i < code.Length && !_stopped)
             {
                 if (++_operations > MaxOperations)
                 {
+                    Problems++;
                     return;
                 }
 
@@ -117,6 +183,17 @@ public static class CharStringConverter
                 // 32 and above is a number, in one of three encodings.
                 if (b >= 32)
                 {
+                    // The operand stack is capped at the limit the file already
+                    // names. It was a List with an initial capacity and no
+                    // maximum, so a charstring could push without bound
+                    // (IA-207).
+                    if (_stack.Count >= MaxOperands)
+                    {
+                        Problems++;
+                        _stopped = true;
+                        return;
+                    }
+
                     if (b <= 246)
                     {
                         _stack.Add(b - 139);
@@ -178,10 +255,17 @@ public static class CharStringConverter
                         _stack.Clear();
                         break;
 
+                    // Bottom-indexed, like every other drawing operator here.
+                    // The three moveto cases read _stack[^2] and _stack[^1]
+                    // while rlineto, rrcurveto and the rest read _stack[0]
+                    // onwards - two conventions in one interpreter, agreeing
+                    // only when the stack holds exactly the operator's
+                    // arguments, which is the specification's model and what
+                    // bottom-indexing assumes (IA-207).
                     case 21:                                        // rmoveto
                         if (_stack.Count >= 2)
                         {
-                            MoveBy(_stack[^2], _stack[^1]);
+                            MoveBy(_stack[0], _stack[1]);
                         }
 
                         _stack.Clear();
@@ -190,7 +274,7 @@ public static class CharStringConverter
                     case 22:                                        // hmoveto
                         if (_stack.Count >= 1)
                         {
-                            MoveBy(_stack[^1], 0);
+                            MoveBy(_stack[0], 0);
                         }
 
                         _stack.Clear();
@@ -199,7 +283,7 @@ public static class CharStringConverter
                     case 4:                                         // vmoveto
                         if (_stack.Count >= 1)
                         {
-                            MoveBy(0, _stack[^1]);
+                            MoveBy(0, _stack[0]);
                         }
 
                         _stack.Clear();
@@ -268,6 +352,11 @@ public static class CharStringConverter
                             if (index >= 0 && index < font.Subrs.Count)
                             {
                                 Run(font.Subrs[index], depth + 1);
+
+                                if (_stopped)
+                                {
+                                    return;
+                                }
                             }
                         }
 
@@ -278,6 +367,7 @@ public static class CharStringConverter
 
                     case 14:                                        // endchar
                         _stack.Clear();
+                        _stopped = true;
                         return;
 
                     case 12:
@@ -316,6 +406,7 @@ public static class CharStringConverter
 
                 case 6:                                             // seac
                     Seac(depth);
+                    _stopped = true;                 // ends the character (IA-201)
                     return true;
 
                 case 7:                                             // sbw
@@ -403,13 +494,26 @@ public static class CharStringConverter
 
             _stack.RemoveRange(_stack.Count - 2, 2);
 
-            var arguments = new List<double>(Math.Max(0, argumentCount));
+            // argumentCount comes out of the charstring, so it is whatever the
+            // font says. It used to size the list directly: a declared count of
+            // two billion asked for about 16 GB of capacity before a single
+            // argument was read. Type 1 allows at most 24 operands on the stack
+            // (Section 6.1), and in any case there cannot be more arguments
+            // than there are numbers to take, so both are an upper bound.
+            var take = Math.Clamp(argumentCount, 0, Math.Min(MaxOperands, _stack.Count));
 
-            for (var i = 0; i < argumentCount && _stack.Count > 0; i++)
+            var arguments = new List<double>(take);
+
+            for (var i = 0; i < take; i++)
             {
-                arguments.Insert(0, _stack[^1]);
+                arguments.Add(_stack[^1]);
                 _stack.RemoveAt(_stack.Count - 1);
             }
+
+            // Taken off the top, so they come out backwards. Reversed once
+            // here rather than with Insert(0) per argument, which was
+            // quadratic and was not counted against the interpreter's fuel.
+            arguments.Reverse();
 
             switch (index)
             {
@@ -450,7 +554,16 @@ public static class CharStringConverter
             _inFlex = false;
 
             // Seven collected points: a reference point then six control
-            // points. Anything else means the font's flex was malformed.
+            // points. Anything else means the font's flex was malformed, and
+            // is counted rather than silently discarded (IA-206).
+            if (_flexPoints.Count < 14)
+            {
+                if (_flexPoints.Count > 0)
+                {
+                    Problems++;
+                }
+            }
+
             if (_flexPoints.Count >= 14)
             {
                 var p = _flexPoints;
@@ -508,8 +621,8 @@ public static class CharStringConverter
 
             _seacDepth++;
 
-            var baseGlyph = Convert(font, baseName);
-            var accentGlyph = Convert(font, accentName);
+            var baseGlyph = Convert(font, baseName, _seacDepth);
+            var accentGlyph = Convert(font, accentName, _seacDepth);
 
             Steps.Clear();
             Steps.AddRange(baseGlyph.Steps);
@@ -527,7 +640,33 @@ public static class CharStringConverter
             }
 
             _seacDepth--;
-            _ = depth;
+
+            // depth is the CALL depth, which this method does not need: the
+            // seac nesting it guards against travels through _seacDepth and
+            // the static Convert, which is what IA-001 fixed. Kept in the
+            // signature because the escaped-operator dispatch passes it
+            // uniformly; it is not a discarded value that was meant to be
+            // used (IA-122).
+        }
+
+        /// <summary>
+        /// Ends a flex that the charstring never closed.
+        /// </summary>
+        /// <remarks>
+        /// _inFlex was cleared only by OtherSubr 0, so a charstring that opened
+        /// a flex and was then truncated - or whose Run bailed out on depth or
+        /// fuel - left the flag set, and every later rmoveto was diverted into
+        /// _flexPoints instead of emitting a Move (IA-202). Called by Convert
+        /// after Run, where the glyph is known to be over however it ended.
+        /// </remarks>
+        internal void FinishFlex()
+        {
+            if (_inFlex)
+            {
+                Problems++;
+                _inFlex = false;
+                _flexPoints.Clear();
+            }
         }
 
         internal void ClosePath() => _open = false;
@@ -537,11 +676,26 @@ public static class CharStringConverter
             if (_inFlex)
             {
                 // Inside flex these are not moves: they are the control points.
-                _x += dx;
-                _y += dy;
-                _flexPoints.Add(_x);
-                _flexPoints.Add(_y);
-                return;
+                //
+                // Bounded, because a flex is seven points and nothing more: a
+                // charstring that opens one and never closes it used to divert
+                // every later move into this list, which grew until the fuel
+                // limit stopped it and meant every remaining contour in the
+                // glyph vanished (IA-202).
+                if (_flexPoints.Count >= 16)
+                {
+                    _inFlex = false;
+                    _flexPoints.Clear();
+                    Problems++;
+                }
+                else
+                {
+                    _x += dx;
+                    _y += dy;
+                    _flexPoints.Add(_x);
+                    _flexPoints.Add(_y);
+                    return;
+                }
             }
 
             _x += dx;

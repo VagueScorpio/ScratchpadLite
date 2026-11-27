@@ -125,10 +125,6 @@ public static class Commands
     /// <summary>Takes a <see cref="Editor.CaseMode"/> as its parameter.</summary>
     public static readonly RoutedUICommand ChangeCase = Make("Change Case", nameof(ChangeCase));
 
-    public static readonly RoutedUICommand TextColor = Make("Text Color...", nameof(TextColor));
-
-    public static readonly RoutedUICommand Highlight = Make("Highlight...", nameof(Highlight));
-
     /// <summary>Takes the style name as its parameter.</summary>
     public static readonly RoutedUICommand SetParagraphStyle =
         Make("Paragraph Style", nameof(SetParagraphStyle));
@@ -159,12 +155,6 @@ public static class Commands
 
     public static readonly RoutedUICommand ShrinkFont =
         Make("Shrink Font", nameof(ShrinkFont), Key(System.Windows.Input.Key.OemComma, CtrlShift));
-
-    /// <summary>Takes the size in points as its parameter.</summary>
-    public static readonly RoutedUICommand SetFontSize = Make("Font Size", nameof(SetFontSize));
-
-    /// <summary>Takes the family name as its parameter.</summary>
-    public static readonly RoutedUICommand SetFontFamily = Make("Font", nameof(SetFontFamily));
 
     /// <summary>Takes the line spacing multiple as its parameter.</summary>
     public static readonly RoutedUICommand SetLineSpacing = Make("Line Spacing", nameof(SetLineSpacing));

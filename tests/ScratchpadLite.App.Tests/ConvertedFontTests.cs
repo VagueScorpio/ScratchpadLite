@@ -173,6 +173,8 @@ public class ConvertedFontTests(ITestOutputHelper output)
         // folder, the first loads and every one after it throws - either
         // FileFormatException or a NullReferenceException from inside the cache -
         // whether or not the fonts are valid.
+        SweepStaleFolders();
+
         var folder = Path.Combine(Path.GetTempPath(), $"sp-conv-{Guid.NewGuid():N}");
         Directory.CreateDirectory(folder);
 
@@ -208,5 +210,53 @@ public class ConvertedFontTests(ITestOutputHelper output)
             glyphTypeface.CharacterToGlyphMap.Count,
             widths,
             largest);
+    }
+
+    /// <summary>
+    /// Deletes <c>sp-conv-*</c> folders a previous run left in %TEMP%, once
+    /// they are a day old.
+    /// </summary>
+    /// <remarks>
+    /// The folders above cannot be deleted at the end of the test that makes
+    /// them, for the reasons given there, and nothing ever cleaned them - so
+    /// every developer run left permanent directories behind (IA-118). A day
+    /// old, and never this run's own, because WPF still holds the files of a
+    /// font loaded a moment ago.
+    /// <para>
+    /// The app does exactly this for its own unpacked embedded fonts in
+    /// <c>FontEmbedding.TidyUnpacked</c>; this is the same idea for the
+    /// folders only the suite creates.
+    /// </para>
+    /// <para>
+    /// Everything here is best-effort. A folder another run is using, or one
+    /// Windows will not let go of, is left alone: a failure to tidy must never
+    /// be a test failure.
+    /// </para>
+    /// </remarks>
+    private static void SweepStaleFolders()
+    {
+        var cutoff = DateTime.UtcNow - TimeSpan.FromDays(1);
+
+        try
+        {
+            foreach (var folder in Directory.GetDirectories(Path.GetTempPath(), "sp-conv-*"))
+            {
+                try
+                {
+                    if (Directory.GetCreationTimeUtc(folder) < cutoff)
+                    {
+                        Directory.Delete(folder, recursive: true);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // In use, or not ours to remove.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // %TEMP% itself could not be listed.
+        }
     }
 }

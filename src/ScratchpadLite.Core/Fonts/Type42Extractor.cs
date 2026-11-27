@@ -60,11 +60,22 @@ public static class Type42Extractor
         // that produces a valid table directory needs no guess at all.
         FontFormatException? first = null;
 
-        foreach (var stripPadding in new[] { false, true })
+        // The documented rule is tried first: only a string of the maximum
+        // chunk length has been split, so only such a string can carry a pad
+        // byte. The remark at the top of this class describes exactly that and
+        // the code never implemented it - it stripped a byte from every
+        // even-length non-final chunk, which is why "try both" had to exist,
+        // and a font whose /sfnts mixes split and unsplit strings could not be
+        // read by either setting (IA-169). The two older readings stay behind
+        // it as a fallback, because validation picks the winner and the test
+        // corpus was built against them.
+        var longest = chunks.Max(c => c.Length);
+
+        foreach (var strategy in new[] { Padding.MaximumLengthOnly, Padding.None, Padding.EveryEvenChunk })
         {
             try
             {
-                return Reassemble(chunks, stripPadding);
+                return Reassemble(chunks, strategy, longest);
             }
             catch (FontFormatException ex)
             {
@@ -77,7 +88,24 @@ public static class Type42Extractor
             + $"({first!.Message})", first);
     }
 
-    private static byte[] Reassemble(List<byte[]> chunks, bool stripPadding)
+    /// <summary>Which strings a pad byte is taken off.</summary>
+    private enum Padding
+    {
+        /// <summary>None of them.</summary>
+        None,
+
+        /// <summary>
+        /// Only a non-final string as long as the longest one, which is the
+        /// rule the specification describes: a string shorter than the maximum
+        /// was not split, so it was never padded.
+        /// </summary>
+        MaximumLengthOnly,
+
+        /// <summary>Every non-final string of even length.</summary>
+        EveryEvenChunk,
+    }
+
+    private static byte[] Reassemble(List<byte[]> chunks, Padding padding, int longest)
     {
         using var joined = new MemoryStream();
 
@@ -87,10 +115,11 @@ public static class Type42Extractor
 
             // Only a chunk that was split from a longer run can carry a pad
             // byte, and the last chunk never is.
-            var padded = stripPadding
+            var padded = padding is not Padding.None
                          && i < chunks.Count - 1
                          && chunk.Length % 2 == 0
-                         && chunk.Length > 1;
+                         && chunk.Length > 1
+                         && (padding is Padding.EveryEvenChunk || chunk.Length == longest);
 
             joined.Write(chunk, 0, padded ? chunk.Length - 1 : chunk.Length);
         }
@@ -138,10 +167,32 @@ public static class Type42Extractor
                 break;
             }
 
-            // "def" or "readonly def" ends the array; a '<' after that belongs
-            // to something else in the file.
+            // What ends the array. "def" or "readonly def" does - but so does
+            // the start of the next PostScript definition, and scanning for
+            // " def" alone rejected a whole legitimate layout: Adobe TN #5012
+            // documents "/sfnts 12 array def dup 0 <0001...> put" beside the
+            // array-literal form, and there " def" comes BEFORE the first hex
+            // string, so this broke out at once and the font was reported as
+            // having an empty /sfnts array (IA-169).
+            //
+            // A '/' that starts a new name at the top level is the real
+            // terminator for both layouts. "dup" and "put" sit between the
+            // strings in the second form and must not end the scan.
+            var next = text.IndexOf('/', at);
+
+            if (next >= 0 && next < open)
+            {
+                break;
+            }
+
             var definition = text.IndexOf(" def", at, StringComparison.Ordinal);
-            if (definition >= 0 && definition < open)
+
+            // In the dup/put form the array's own "def" precedes the strings,
+            // so " def" only ends the scan when no "dup" follows it before the
+            // string.
+            if (definition >= 0 && definition < open
+                && text.IndexOf("dup", definition, StringComparison.Ordinal) is var dup
+                && (dup < 0 || dup > open))
             {
                 break;
             }

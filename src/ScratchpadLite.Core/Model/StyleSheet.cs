@@ -24,6 +24,41 @@ public sealed record ParagraphStyle
 
     /// <summary>1 to 6 for Heading 1 to 6. Used for DOCX outline levels and Markdown.</summary>
     public int? OutlineLevel { get; init; }
+
+    /// <summary>
+    /// This style with every measurement forced into a range the layout engine
+    /// will accept.
+    /// </summary>
+    /// <remarks>
+    /// data/styles.json is a file the user is invited to edit, and the values
+    /// in it reach WPF unchanged. WPF rejects a FontSize of zero, a negative
+    /// one, or a non-finite one with an ArgumentException, and it throws the
+    /// same for a LineHeight of zero or less. Thrown during window
+    /// construction, that is not a bad document - it is an application that
+    /// will not start, on this launch or any later one, with no message naming
+    /// the file and no way to repair it from inside the app. One mistyped digit
+    /// did it. Clamping belongs here, at the one point every style passes
+    /// through, rather than at the fifty-odd places that consume one.
+    /// </remarks>
+    internal ParagraphStyle Checked() => this with
+    {
+        SizePt = Clamp(SizePt, StyleSheet.MinSizePt, StyleSheet.MaxSizePt, 11),
+        LineSpacing = Clamp(LineSpacing, 0.1, 10, 1.0),
+        IndentLeftPt = Finite(IndentLeftPt),
+        SpaceBeforePt = Finite(SpaceBeforePt),
+        SpaceAfterPt = Finite(SpaceAfterPt),
+        OutlineLevel = OutlineLevel is { } level && level is >= 1 and <= 6 ? level : null,
+    };
+
+    /// <summary>
+    /// NaN and the infinities are not "out of range" - they fail every
+    /// comparison, so Math.Clamp would hand them straight back. They have to be
+    /// tested for first and replaced with the built-in default.
+    /// </summary>
+    private static double Clamp(double value, double min, double max, double fallback) =>
+        double.IsFinite(value) ? Math.Clamp(value, min, max) : fallback;
+
+    private static double Finite(double value) => double.IsFinite(value) ? value : 0;
 }
 
 /// <summary>
@@ -49,6 +84,17 @@ public sealed class StyleSheet
 
     public const string NormalStyleName = "Normal";
 
+    /// <summary>
+    /// The range a point size has to be inside for the layout engine to accept
+    /// it. Defined here, beside the model, because both the style sheet loader
+    /// and the font-size command need the same answer and the audit found that
+    /// one concept with two homes drifts.
+    /// </summary>
+    public const double MinSizePt = 1;
+
+    /// <inheritdoc cref="MinSizePt"/>
+    public const double MaxSizePt = 1638;
+
     private readonly Dictionary<string, ParagraphStyle> _styles;
 
     private StyleSheet(IEnumerable<ParagraphStyle> styles)
@@ -56,7 +102,9 @@ public sealed class StyleSheet
         _styles = new Dictionary<string, ParagraphStyle>(StringComparer.OrdinalIgnoreCase);
         foreach (var style in styles)
         {
-            _styles[style.Name] = style;
+            // Checked(), not style: every path that builds a sheet arrives
+            // here, including the user's hand-edited data/styles.json.
+            _styles[style.Name] = style.Checked();
         }
 
         // Normal is the fallback for every unknown style name, so it has to
@@ -68,7 +116,19 @@ public sealed class StyleSheet
     }
 
     /// <summary>The style sheet built into the .exe.</summary>
-    public static StyleSheet Default { get; } = LoadEmbedded();
+    /// <remarks>
+    /// Lazy. As a field initializer it ran the moment anything touched this
+    /// class, which on the startup path is <see cref="WriteDefaultIfMissing"/>
+    /// - so every launch read the embedded resource and parsed its JSON even
+    /// when <c>data/styles.json</c> was present and this sheet was never used,
+    /// and the result was thrown away four lines later (IA-225). Section 2.1
+    /// allows the single-instance check, paths, settings, theme and window
+    /// before the first frame, and nothing else.
+    /// </remarks>
+    public static StyleSheet Default => Embedded.Value;
+
+    private static readonly Lazy<StyleSheet> Embedded =
+        new(LoadEmbedded, LazyThreadSafetyMode.ExecutionAndPublication);
 
     /// <summary>
     /// The styles in <see cref="StyleNames"/> order, then anything the user
@@ -159,9 +219,46 @@ public sealed class StyleSheet
             }
 
             using var source = EmbeddedStream();
-            using var target = File.Create(path);
-            source.CopyTo(target);
-            Log.Info("wrote the default styles.json");
+
+            if (source is null)
+            {
+                return;        // already logged; the built-in sheet still works
+            }
+
+            // Written beside the target and moved into place. A direct
+            // File.Create then CopyTo is not atomic, and this method's contract
+            // is "never overwrites" while LoadOrDefault deliberately never
+            // repairs a damaged file - so a crash, a full disk or a removed USB
+            // stick part-way through left a truncated styles.json that would
+            // never parse and never be rewritten. The user got a Log.Warn they
+            // never see and the built-in sheet for ever.
+            var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+
+            try
+            {
+                using (var target = File.Create(temp))
+                {
+                    source.CopyTo(target);
+                    target.Flush(flushToDisk: true);
+                }
+
+                File.Move(temp, path);
+                Log.Info("wrote the default styles.json");
+            }
+            catch
+            {
+                try
+                {
+                    File.Delete(temp);
+                }
+                catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+                {
+                    // Nothing more to try; the outer handler reports the real
+                    // failure and a stray .tmp is not worth a second one.
+                }
+
+                throw;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -174,27 +271,56 @@ public sealed class StyleSheet
         try
         {
             using var stream = EmbeddedStream();
-            var dto = JsonSerializer.Deserialize(stream, StyleSheetJson.Default.StyleSheetFile);
-            if (dto?.Styles is { Count: > 0 })
+
+            if (stream is not null)
             {
-                return new StyleSheet(dto.Styles);
+                var dto = JsonSerializer.Deserialize(stream, StyleSheetJson.Default.StyleSheetFile);
+                if (dto?.Styles is { Count: > 0 })
+                {
+                    return new StyleSheet(dto.Styles);
+                }
             }
         }
         catch (JsonException ex)
         {
             // A broken embedded resource is a build problem, not a user problem,
-            // so it must not take the app down at startup.
+            // so it must not take the app down at startup. That now holds for a
+            // MISSING resource too, not only an unparseable one.
             Log.Error("the built-in style sheet could not be parsed", ex);
         }
 
         return new StyleSheet([new ParagraphStyle { Name = NormalStyleName }]);
     }
 
-    private static Stream EmbeddedStream() =>
-        typeof(StyleSheet).Assembly.GetManifestResourceStream("ScratchpadLite.Core.default-styles.json")
-        ?? throw new InvalidOperationException(
-            "default-styles.json is missing from the assembly. Check the EmbeddedResource in "
-            + "ScratchpadLite.Core.csproj; its LogicalName must be ScratchpadLite.Core.default-styles.json.");
+    /// <summary>
+    /// The built-in sheet's bytes, or null when the resource is not in the
+    /// assembly.
+    /// </summary>
+    /// <remarks>
+    /// Null rather than a throw. This used to throw InvalidOperationException,
+    /// and <see cref="LoadEmbedded"/> catches only JsonException - so a build
+    /// or packaging change that broke the resource's LogicalName produced an
+    /// .exe that died on launch inside a static initializer, which is a
+    /// TypeInitializationException with the real cause nested inside it. The
+    /// comment in LoadEmbedded says a broken embedded resource "must not take
+    /// the app down at startup"; it guarded the parse and not the absence.
+    /// The diagnostic is still worth having, so it is logged.
+    /// </remarks>
+    private static Stream? EmbeddedStream()
+    {
+        var stream = typeof(StyleSheet).Assembly
+            .GetManifestResourceStream("ScratchpadLite.Core.default-styles.json");
+
+        if (stream is null)
+        {
+            Log.Error(
+                "default-styles.json is missing from the assembly. Check the EmbeddedResource in "
+                + "ScratchpadLite.Core.csproj; its LogicalName must be "
+                + "ScratchpadLite.Core.default-styles.json. Falling back to the built-in Normal style.");
+        }
+
+        return stream;
+    }
 }
 
 /// <summary>The shape of default-styles.json and data/styles.json.</summary>

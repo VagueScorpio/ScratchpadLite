@@ -1,3 +1,7 @@
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using ScratchpadLite.Core.Model;
 using System.IO;
 using System.Text;
 using ScratchpadLite.App.Services;
@@ -166,6 +170,54 @@ public class FileOpsTests : IDisposable
         Assert.Null(FileOps.Stamp.Of(path));
         Assert.False(FileOps.ChangedOnDisk(path, null));
     }
+
+    /// <summary>
+    /// A replace that failed is only treated as a save when the destination can
+    /// be shown to hold the new bytes (audit IA-008).
+    /// </summary>
+    /// <remarks>
+    /// Swap used to catch the failure, see that the temporary file was gone,
+    /// and return normally on the reasoning that it "got far enough". The
+    /// caller reads a normal return as "saved": it clears the dirty flag, stops
+    /// the exit prompt asking, and deletes the recovery copy. Where the guess
+    /// was wrong the edit was lost in silence while the status bar said Saved.
+    /// The real failure cannot be staged here without a filesystem filter, so
+    /// this covers the decision the fix turns on instead.
+    /// </remarks>
+    [Fact]
+    public void AFailedReplaceCountsAsSavedOnlyWhenTheDestinationProvesIt()
+    {
+        var landed = typeof(FileOps).GetMethod(
+            "Landed",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+
+        Assert.NotNull(landed);
+
+        bool Ask(string path, long length, DateTime writeUtc) =>
+            (bool)landed!.Invoke(null, [path, length, writeUtc])!;
+
+        var path = Path("letter.txt");
+        File.WriteAllText(path, "the new content", Encoding.UTF8);
+
+        var info = new FileInfo(path);
+
+        // The replace really did land: same length, and the destination is at
+        // least as new as the temporary file was.
+        Assert.True(Ask(path, info.Length, info.LastWriteTimeUtc));
+
+        // Untouched destination. Its timestamp is older than the write that was
+        // supposed to replace it, which is the case that used to be read as a
+        // successful save.
+        Assert.False(Ask(path, info.Length, info.LastWriteTimeUtc.AddMinutes(1)));
+
+        // Replaced by something that is not what was written.
+        Assert.False(Ask(path, info.Length + 1, info.LastWriteTimeUtc));
+
+        // Destination gone entirely: on this path the caller is about to
+        // discard the user's only other copy, so an unanswerable question has
+        // to be answered no.
+        Assert.False(Ask(Path("absent.txt"), 0, DateTime.UtcNow));
+    }
 }
 
 /// <summary>
@@ -200,4 +252,107 @@ public class RecentFilesTests
         RecentFiles.Remove(first);
         RecentFiles.Remove(second);
     }
+
+    // --- IA-198, the settings that now do something ------------------------
+
+    /// <summary>
+    /// A file over the user's own <c>MaxOpenFileBytes</c> is refused, and the
+    /// message says it was their limit.
+    /// </summary>
+    /// <remarks>
+    /// This setting appeared in the suite exactly twice - in a dialog
+    /// round-trip literal and in a defaults check - while nothing in the app
+    /// read it, so somebody who set it to 5 MB to protect themselves was not
+    /// protected. It was wired up in this version's first pass; the report
+    /// asked for the behavioural test that would have made its absence
+    /// visible, and this is it.
+    /// </remarks>
+    [Fact]
+    public async Task AFileOverTheUsersOwnLimitIsRefused()
+    {
+        Core.Platform.AppPaths.Initialize();
+        var path = Temp("big.txt");
+        File.WriteAllText(path, new string('x', 4096));
+
+        var refused = await Assert.ThrowsAnyAsync<Exception>(
+            () => DocumentIo.ReadAsync(path, StyleSheet.Default, 1024, CancellationToken.None));
+
+        Assert.Contains("1", refused.Message, StringComparison.Ordinal);
+
+        // And the same file opens when the limit allows it, so the test is
+        // about the limit and not about the file.
+        var opened = await DocumentIo.ReadAsync(
+            path, StyleSheet.Default, 1024 * 1024, CancellationToken.None);
+
+        Assert.NotEmpty(opened.Document.Blocks);
+    }
+
+    /// <summary>
+    /// A limit the user set above the hard cap does not raise the hard cap,
+    /// and one set to zero does not refuse everything.
+    /// </summary>
+    [Fact]
+    public async Task TheUsersLimitIsClampedIntoTheHardOne()
+    {
+        var path = Temp("small.txt");
+        File.WriteAllText(path, "hello");
+
+        // Zero clamps up to 1 byte rather than refusing a file of any size,
+        // and 5 bytes of text is over that - so this proves the clamp happens
+        // rather than the setting being used raw.
+        await Assert.ThrowsAnyAsync<Exception>(
+            () => DocumentIo.ReadAsync(path, StyleSheet.Default, 0, CancellationToken.None));
+
+        var opened = await DocumentIo.ReadAsync(
+            path, StyleSheet.Default, long.MaxValue, CancellationToken.None);
+
+        Assert.NotEmpty(opened.Document.Blocks);
+    }
+
+    /// <summary>
+    /// The recent list is truncated to the count the user asked for. The one
+    /// test that touched this hard-coded <c>Load(10)</c>, which is the number
+    /// the setting defaults to - so it would have passed whatever the setting
+    /// said.
+    /// </summary>
+    [Fact]
+    public void TheRecentListIsTruncatedToTheCountAsked()
+    {
+        Core.Platform.AppPaths.Initialize();
+
+        var added = Enumerable.Range(1, 12)
+            .Select(i => Temp($"recent-{i}-{Guid.NewGuid():N}.txt"))
+            .ToList();
+
+        try
+        {
+            foreach (var path in added)
+            {
+                RecentFiles.Add(path);
+            }
+
+            Assert.Equal(3, RecentFiles.Load(3).Count);
+            Assert.Single(RecentFiles.Load(1));
+
+            // Newest first, so a smaller count keeps the most recent rather
+            // than the first ones added - which is the half of "truncated"
+            // that a count assertion alone would not catch.
+            Assert.Equal(added[^1], RecentFiles.Load(3)[0], StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain(added[0], RecentFiles.Load(3), StringComparer.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            // The list is a file on disk shared by every test in this
+            // assembly, so twelve entries left behind would be twelve entries
+            // the next test sees (IA-196).
+            foreach (var path in added)
+            {
+                RecentFiles.Remove(path);
+            }
+        }
+    }
+
+    /// <summary>A path in %TEMP% unique to this run.</summary>
+    private static string Temp(string name) =>
+        System.IO.Path.Combine(System.IO.Path.GetTempPath(), "sp-ia198-" + name);
 }

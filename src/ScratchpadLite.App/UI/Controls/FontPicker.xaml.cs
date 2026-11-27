@@ -150,7 +150,28 @@ public partial class FontPicker : UserControl
             ? groups.OfType<CollectionViewGroup>().Select(g => g.Name?.ToString() ?? "").ToList()
             : [];
 
-    private void OnDropDownOpened(object sender, EventArgs e) => EnsureLoaded();
+    private void OnDropDownOpened(object sender, EventArgs e)
+    {
+        EnsureLoaded();
+
+        // Whatever was typed last time is not a filter for this time.
+        //
+        // Filter was set while typing and never cleared, so after narrowing
+        // the list to "cour" and picking something, the next open still showed
+        // only the fonts matching "cour" - which reads as most of the fonts
+        // having disappeared, with nothing on screen explaining it and no
+        // obvious way back. Cleared on open rather than on close, so that
+        // however the drop-down was dismissed the list starts whole.
+        ClearFilter();
+    }
+
+    private void ClearFilter()
+    {
+        if (Box.ItemsSource is ICollectionView view)
+        {
+            view.Filter = null;
+        }
+    }
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -259,6 +280,5 @@ public partial class FontPicker : UserControl
         public Visibility SampleVisibility { get; } =
             previewInOwnFont && !hasLatinLetters ? Visibility.Visible : Visibility.Collapsed;
 
-        public FontStyle NameStyle { get; } = FontStyles.Normal;
     }
 }

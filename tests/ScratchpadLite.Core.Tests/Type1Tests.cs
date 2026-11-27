@@ -94,7 +94,7 @@ public class AdobeEncodingsTests
     }
 
     [Fact]
-    public void EveryStandardNameIsOne​TheGlyphListKnows()
+    public void EveryStandardNameIsOneTheGlyphListKnows()
     {
         // seac resolves accents through this table and then through the AGL, so
         // a name here that the AGL does not know would be a dead end.
@@ -259,11 +259,51 @@ public class Type1ConverterTests(ITestOutputHelper output)
 
         // Every charstring decrypted to something an interpreter can read: the
         // first byte is either a number or a known operator, never random.
+        //
+        // This used to assert only code.Length > 0, which the comment above
+        // does not describe and which any non-empty byte array satisfies -
+        // including one that decrypted with the wrong key. Audit IA-051.
         foreach (var (name, code) in font.CharStrings)
         {
             Assert.True(code.Length > 0, $"{name} decrypted to nothing");
+
+            var first = code[0];
+
+            Assert.True(
+                IsAValidFirstToken(first),
+                $"{name} starts with 0x{first:X2}, which is not a Type 1 number or operator "
+                + "- the charstring did not decrypt correctly");
         }
     }
+
+    /// <summary>
+    /// Whether a byte can legally begin a Type 1 charstring (specification
+    /// Section 6.2: numbers and the charstring operators).
+    /// </summary>
+    /// <remarks>
+    /// 32 and above is always the start of a number. Below that, only the
+    /// operators that exist: 0, 2 and 15 to 20 and 23 to 29 are unassigned, so
+    /// a charstring beginning with one of those did not decrypt.
+    /// </remarks>
+    private static bool IsAValidFirstToken(byte first) =>
+        first >= 32
+        || first is 1                       // hstem
+            or 3                            // vstem
+            or 4                            // vmoveto
+            or 5                            // rlineto
+            or 6                            // hlineto
+            or 7                            // vlineto
+            or 8                            // rrcurveto
+            or 9                            // closepath
+            or 10                           // callsubr
+            or 11                           // return
+            or 12                           // escape: a two-byte operator
+            or 13                           // hsbw
+            or 14                           // endchar
+            or 21                           // rmoveto
+            or 22                           // hmoveto
+            or 30                           // vhcurveto
+            or 31;                          // hvcurveto
 
     [Theory]
     [MemberData(nameof(Fixtures))]
@@ -415,5 +455,105 @@ public class Type1ConverterTests(ITestOutputHelper output)
 
                 return null;
             });
+    }
+}
+
+/// <summary>
+/// The CFF writer's number encoding (audit IA-029, IA-030).
+/// </summary>
+/// <remarks>
+/// The first tests this class has had. CffWriter is 506 lines and was named by
+/// no test file in the solution, which is how a malformed real number survived
+/// in it: a value needing a negative exponent was written with two exponent
+/// markers, and every FontMatrix entry for a font with unitsPerEm above 10,000
+/// needs one.
+/// </remarks>
+public class CffNumberTests
+{
+    [Theory]
+    [InlineData(0.001)]                 // 1/1000 units per em
+    [InlineData(1.0 / 2048)]            // a real TrueType-flavoured em square
+    [InlineData(1.0 / 100000)]          // formats as 1E-05: the broken case
+    [InlineData(-0.5)]
+    [InlineData(-1.0 / 65536)]          // negative mantissa AND exponent
+    [InlineData(12.5)]
+    [InlineData(0)]
+    public void ARealNumberSurvivesItsOwnEncoding(double value)
+    {
+        var text = Decode(Encode(value));
+
+        Assert.True(
+            double.TryParse(text, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var read),
+            $"the encoded form '{text}' is not a number");
+
+        // The writer formats to G8, so this compares at that precision rather
+        // than demanding an exact double.
+        Assert.Equal(value, read, 8);
+    }
+
+    [Fact]
+    public void ANegativeExponentUsesTheOneNibbleThatMeansIt()
+    {
+        // CFF Table 5: 0xB is "E" and 0xC is "E-". The sign is part of the
+        // exponent nibble, so a value like 1E-05 must carry exactly one of
+        // them. It used to emit 0xB and then 0xC, which is two exponent
+        // markers and unreadable.
+        var nibbles = Nibbles(Encode(1.0 / 100000));
+
+        Assert.Equal(1, nibbles.Count(n => n is 0xB or 0xC));
+        Assert.Contains((byte)0xC, nibbles);
+    }
+
+    private static byte[] Encode(double value)
+    {
+        var method = typeof(CffWriter).GetMethod(
+            "AddReal",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+
+        Assert.NotNull(method);
+
+        var dict = new List<byte>();
+        method!.Invoke(null, [dict, value]);
+
+        // The leading 30 is the "real number" operator, not part of the value.
+        Assert.Equal(30, dict[0]);
+
+        return dict.Skip(1).ToArray();
+    }
+
+    private static List<byte> Nibbles(byte[] encoded)
+    {
+        var nibbles = new List<byte>();
+
+        foreach (var b in encoded)
+        {
+            nibbles.Add((byte)(b >> 4));
+            nibbles.Add((byte)(b & 0xF));
+        }
+
+        return nibbles;
+    }
+
+    /// <summary>Reads the nibble form back as text, per CFF Table 5.</summary>
+    private static string Decode(byte[] encoded)
+    {
+        var text = new StringBuilder();
+
+        foreach (var nibble in Nibbles(encoded))
+        {
+            switch (nibble)
+            {
+                case <= 9: text.Append((char)('0' + nibble)); break;
+                case 0xA: text.Append('.'); break;
+                case 0xB: text.Append('E'); break;
+                case 0xC: text.Append("E-"); break;
+                case 0xE: text.Append('-'); break;
+                case 0xF: return text.ToString();
+                default: break;             // 0xD is reserved
+            }
+        }
+
+        return text.ToString();
     }
 }

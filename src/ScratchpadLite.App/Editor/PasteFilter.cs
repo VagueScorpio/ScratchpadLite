@@ -99,9 +99,39 @@ internal static class PasteFilter
             // the new text picks up the formatting already in force there,
             // which is what "paste as plain text" is expected to do: no
             // formatting from the source, the formatting of the destination.
+            //
+            // One line per paragraph. The whole string used to go into a single
+            // run, which put literal CR and LF characters into the document:
+            // ten lines from Notepad became one paragraph carrying invisible
+            // control characters that then travelled into every format it was
+            // saved as. Split handles all three endings, so mixed endings - and
+            // they happen - come out right.
+            var lines = text.ReplaceLineEndings("\n").Split('\n');
             var caret = rtb.CaretPosition;
-            caret.InsertTextInRun(text);
-            rtb.CaretPosition = caret.GetPositionAtOffset(text.Length) ?? caret;
+
+            for (var i = 0; i < lines.Length; i++)
+            {
+                if (i > 0)
+                {
+                    caret = caret.InsertParagraphBreak();
+                }
+
+                if (lines[i].Length == 0)
+                {
+                    continue;
+                }
+
+                // InsertTextInRun needs a position in text content, and the
+                // start of a freshly broken paragraph is not always one.
+                var at = caret.IsAtInsertionPosition
+                    ? caret
+                    : caret.GetInsertionPosition(System.Windows.Documents.LogicalDirection.Forward);
+
+                at.InsertTextInRun(lines[i]);
+                caret = at.GetPositionAtOffset(lines[i].Length) ?? at;
+            }
+
+            rtb.CaretPosition = caret;
         }
         finally
         {

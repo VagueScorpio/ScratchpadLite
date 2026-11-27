@@ -25,8 +25,12 @@ public partial class MainWindow
     /// <summary>The matches as last computed, and what they were computed from.</summary>
     private IReadOnlyList<TextRange> _matches = [];
 
-    private DocumentSession? _matchesFor;
-    private FindEngine.Options? _matchesFrom;
+    // _matchesFor and _matchesFrom used to live here: a DocumentSession and a
+    // FindEngine.Options written in five places and read in none (IA-228).
+    // They promised a cache - "reuse the matches when the document and the
+    // options have not changed" - that was never built, and could not be built
+    // from those two fields alone, because Replace changes the document and
+    // neither of them would notice. Deleted rather than left as a promise.
 
     /// <summary>
     /// Set once the spell checker has been switched on for the first time,
@@ -100,8 +104,6 @@ public partial class MainWindow
         try
         {
             _matches = FindEngine.All(Rtb.Document, options);
-            _matchesFor = _tabs.Active;
-            _matchesFrom = options;
 
             current = FindEngine.IndexOfCurrent(_matches, Rtb.Selection.Start);
 
@@ -112,7 +114,6 @@ public partial class MainWindow
             // Section 6.10: the error shows in the bar, and that is all that
             // happens.
             _matches = [];
-            _matchesFor = null;
 
             FindBar.ShowMessage(ex.Message);
 
@@ -256,7 +257,6 @@ public partial class MainWindow
             var replaced = FindEngine.ReplaceAll(Rtb, options, FindBar.Replacement);
 
             _matches = [];
-            _matchesFor = null;
 
             FindBar.ShowMessage(
                 replaced switch

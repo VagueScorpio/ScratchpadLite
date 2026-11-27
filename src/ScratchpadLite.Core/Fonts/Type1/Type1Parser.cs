@@ -90,6 +90,19 @@ public static class Type1Parser
         using var buffer = new MemoryStream();
         input.CopyTo(buffer);
 
+        // Checked here rather than relying on the cap upstream (IA-060). This
+        // is a public entry point with no size check of its own, and the
+        // narrowing cast below is unchecked. Unreachable today - a
+        // MemoryStream cannot exceed int.MaxValue and CopyTo would throw
+        // first - which is exactly the kind of reasoning that stops holding
+        // when a second caller arrives.
+        if (buffer.Length > Formats.Limits.MaxFontFileBytes)
+        {
+            throw new FontFormatException(
+                $"this Type 1 font is {buffer.Length} bytes, over the "
+                + $"{Formats.Limits.MaxFontFileBytes} limit");
+        }
+
         return Parse(buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
     }
 
@@ -104,7 +117,14 @@ public static class Type1Parser
             return new Font { Unsupported = reason };
         }
 
-        var privateText = Encoding.Latin1.GetString(Decrypt(encrypted, EexecKey, 4));
+        // Decrypted once. It used to be called here for the string and again
+        // below for the bytes: two full decryption passes over the private
+        // block, and four large allocations where one would do, since Decrypt
+        // allocates the plaintext at full length and then copies the span past
+        // the skip (IA-125). Latin1 is what makes the byte and character
+        // offsets coincide, which ReadSubrs and ReadCharStrings rely on.
+        var privateBytes = Decrypt(encrypted, EexecKey, 4);
+        var privateText = Encoding.Latin1.GetString(privateBytes);
         var lenIv = ReadInt(privateText, "/lenIV") ?? 4;
 
         var font = new Font
@@ -132,8 +152,6 @@ public static class Type1Parser
         {
             ReadEncoding(clearText, font.Encoding);
         }
-
-        var privateBytes = Decrypt(encrypted, EexecKey, 4);
 
         ReadSubrs(privateBytes, privateText, lenIv, font.Subrs);
         ReadCharStrings(privateBytes, privateText, lenIv, font.CharStrings);
@@ -182,7 +200,14 @@ public static class Type1Parser
         // PFA: clear text up to and including "eexec", then the encrypted part
         // as hex.
         var text = Encoding.Latin1.GetString(file);
-        var eexec = text.IndexOf("eexec", StringComparison.Ordinal);
+
+        // Anchored on a token boundary (IA-060). This took the first "eexec"
+        // anywhere in the file, including one inside a /Notice string that
+        // merely mentions it - a crafted font, or just a verbose one, then
+        // split in the wrong place and failed with a confusing message about
+        // its CharStrings. The real token stands alone on its line, so the
+        // character before it and the one after it are both whitespace.
+        var eexec = FindToken(text, "eexec");
 
         if (eexec < 0)
         {
@@ -195,10 +220,49 @@ public static class Type1Parser
         return (clear, DecodeHexOrBinary(rest));
     }
 
+    /// <summary>
+    /// The first occurrence of <paramref name="token"/> that stands on its own
+    /// - not part of a longer word and not inside a string - or -1.
+    /// </summary>
+    /// <remarks>
+    /// Falls back to a plain match if no standalone one is found, so a font
+    /// this program used to read is not refused by a stricter rule (IA-060).
+    /// </remarks>
+    private static int FindToken(string text, string token)
+    {
+        var at = 0;
+
+        while (at <= text.Length - token.Length)
+        {
+            var found = text.IndexOf(token, at, StringComparison.Ordinal);
+
+            if (found < 0)
+            {
+                break;
+            }
+
+            var beforeOk = found == 0 || char.IsWhiteSpace(text[found - 1]);
+            var after = found + token.Length;
+            var afterOk = after >= text.Length || char.IsWhiteSpace(text[after]);
+
+            if (beforeOk && afterOk)
+            {
+                return found;
+            }
+
+            at = found + 1;
+        }
+
+        return text.IndexOf(token, StringComparison.Ordinal);
+    }
+
     private static (byte[] Clear, byte[] Encrypted) UnwrapPfb(ReadOnlySpan<byte> file)
     {
-        var clear = new MemoryStream();
-        var binary = new MemoryStream();
+        // using, to match Parse above and CffWriter (IA-060). Harmless for a
+        // MemoryStream either way; the inconsistency is what read as an
+        // oversight.
+        using var clear = new MemoryStream();
+        using var binary = new MemoryStream();
         var at = 0;
 
         while (at + 2 <= file.Length && file[at] == 0x80)
@@ -821,6 +885,25 @@ public static class Type1Parser
             i++;
         }
 
-        return numbers.Count == 0 ? null : numbers.ToArray();
+        if (numbers.Count == 0)
+        {
+            return null;
+        }
+
+        // A requested count is a requirement, not a ceiling.
+        //
+        // This used to return whatever it had found, and three callers read
+        // fixed positions out of the result: FontBBox indexes four entries and
+        // FontMatrix six. A truncated or malformed font gave a shorter array
+        // and they indexed past its end. Returning null instead hands those
+        // callers the sensible defaults they already carry - [0, 0, 1000, 1000]
+        // and [0.001, 0, 0, 0.001, 0, 0] - rather than an exception for the
+        // caller to explain. A count of -1 still means "as many as there are".
+        if (count > 0 && numbers.Count < count)
+        {
+            return null;
+        }
+
+        return numbers.ToArray();
     }
 }

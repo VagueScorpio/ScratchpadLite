@@ -63,6 +63,16 @@ internal sealed class FormattingMarks : FrameworkElement
 
     private Brush _ink = Brushes.Gray;
 
+    /// <summary>
+    /// One frozen pen for the ink, rebuilt only when the ink changes.
+    /// </summary>
+    /// <remarks>
+    /// A Pen was allocated per space and per tab mark, inside OnRender - so a
+    /// screenful of marks allocated a screenful of pens on every repaint, in
+    /// the paint path (IA-092).
+    /// </remarks>
+    private Pen _inkPen = MakePen(Brushes.Gray);
+
     private Brush? _inkSource;
 
     private bool _enabled;
@@ -99,9 +109,30 @@ internal sealed class FormattingMarks : FrameworkElement
             }
 
             _enabled = value;
+
+            // Turning them back on has to repaint even though nothing moved
+            // while they were off, so the remembered signature cannot be
+            // allowed to match.
+            _lastPainted = default;
             InvalidateVisual();
         }
     }
+
+    private int _contentVersion;
+
+    private (int, double, double, double, double, double, double, double) _lastPainted;
+
+    /// <summary>
+    /// How many times <see cref="Refresh"/> has actually asked for a repaint.
+    /// </summary>
+    /// <remarks>
+    /// Here so a test can see the loop NOT running. Refresh is wired to
+    /// LayoutUpdated and a repaint causes another layout pass, so an
+    /// unconditional Refresh never settles; counting the requests is the
+    /// cheapest way to assert that a quiet window stops asking. Reported the
+    /// same way <see cref="LastMarkCount"/> reports the character budget.
+    /// </remarks>
+    internal int RepaintRequests { get; private set; }
 
     /// <summary>
     /// Takes the ink from a foreground brush, and says whether anything
@@ -116,6 +147,15 @@ internal sealed class FormattingMarks : FrameworkElement
     /// reference, which lands whenever WPF gets round to it, so anything that
     /// read it on the way past would be a frame behind.
     /// </remarks>
+    /// <summary>A frozen one-unit pen in this brush. See <see cref="_inkPen"/>.</summary>
+    private static Pen MakePen(Brush ink)
+    {
+        var pen = new Pen(ink, 1);
+        pen.Freeze();
+
+        return pen;
+    }
+
     private bool AdoptInk(Brush foreground)
     {
         if (ReferenceEquals(foreground, _inkSource))
@@ -130,19 +170,73 @@ internal sealed class FormattingMarks : FrameworkElement
         ink.Freeze();
 
         _ink = ink;
+        _inkPen = MakePen(ink);
         _pilcrows.Clear();
         _returns.Clear();
 
         return true;
     }
 
+    /// <summary>
+    /// Told that the document's text changed, so the next
+    /// <see cref="Refresh"/> has to repaint whatever else looks the same.
+    /// </summary>
+    /// <remarks>
+    /// Typing inside an existing line moves a pilcrow without changing the
+    /// scroll offset or the extent, so the geometry below cannot see it. This
+    /// is an O(1) counter rather than a text comparison for that reason.
+    /// </remarks>
+    internal void NoteContentChanged() => _contentVersion++;
+
     /// <summary>Repaints, for a caller that knows the text or the scroll moved.</summary>
+    /// <remarks>
+    /// The caller does not always know. This is wired to LayoutUpdated, and
+    /// InvalidateVisual causes another arrange pass, which raises
+    /// LayoutUpdated again: with an unconditional repaint that is a closed
+    /// loop that never settles. Measured at 1,133,424 layout passes in 1.5
+    /// seconds of an idle window - one core pinned, fan up, battery draining,
+    /// with nothing on screen to say why, for as long as the marks were on.
+    /// So the repaint is conditional: if nothing that the marks are drawn FROM
+    /// has moved, the second pass finds the same signature and stops there.
+    /// </remarks>
     internal void Refresh()
     {
-        if (Enabled)
+        if (!Enabled)
         {
-            InvalidateVisual();
+            return;
         }
+
+        var now = Signature();
+
+        if (now == _lastPainted)
+        {
+            return;
+        }
+
+        _lastPainted = now;
+        RepaintRequests++;
+        InvalidateVisual();
+    }
+
+    /// <summary>
+    /// Everything the painted marks depend on, cheap enough to ask on every
+    /// layout pass. Deliberately not the text itself - see
+    /// <see cref="NoteContentChanged"/>.
+    /// </summary>
+    private (int, double, double, double, double, double, double, double) Signature()
+    {
+        var viewport = Viewport;
+        var target = Target;
+
+        return (
+            _contentVersion,
+            viewport?.VerticalOffset ?? 0,
+            viewport?.HorizontalOffset ?? 0,
+            viewport?.ExtentHeight ?? 0,
+            viewport?.ExtentWidth ?? 0,
+            viewport?.ViewportHeight ?? 0,
+            viewport?.ViewportWidth ?? 0,
+            target?.FontSize ?? 0);
     }
 
     protected override void OnRender(DrawingContext drawingContext)
@@ -475,7 +569,7 @@ internal sealed class FormattingMarks : FrameworkElement
 
         if (hard)
         {
-            dc.DrawEllipse(null, new Pen(_ink, 1), centre, 2.4, 2.4);
+            dc.DrawEllipse(null, _inkPen, centre, 2.4, 2.4);
         }
         else
         {
@@ -497,7 +591,7 @@ internal sealed class FormattingMarks : FrameworkElement
 
         var right = end - 2;
         var left = Math.Min(at.Left + 2, right - 4);
-        var pen = new Pen(_ink, 1);
+        var pen = _inkPen;
 
         dc.DrawLine(pen, new Point(left, y), new Point(right, y));
         dc.DrawLine(pen, new Point(right - 3, y - 3), new Point(right, y));

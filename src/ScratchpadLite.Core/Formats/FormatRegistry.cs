@@ -55,7 +55,17 @@ public static class FormatRegistry
     /// enough for the runtime to load its assembly when the table is first
     /// touched, which happens when the Open dialog is built.
     /// </remarks>
-    private sealed record Entry(FormatInfo Info, Lazy<IFormatHandler>? Handler);
+    /// <remarks>
+    /// A factory, not a Lazy (IA-114). A Lazy handed every caller the same
+    /// object, and DocumentIo sets its Styles immediately before giving it to
+    /// Task.Run - so an open in one tab and an AutoSave write in another
+    /// wrote and read one process-wide field with no synchronisation. Benign
+    /// only because every writer stored the same reference, which stops being
+    /// true the moment there are per-document style sheets or a second
+    /// window. The handlers hold nothing but that property, so one per call
+    /// costs an allocation and removes the question.
+    /// </remarks>
+    private sealed record Entry(FormatInfo Info, Func<IFormatHandler>? Handler);
 
     private static readonly Entry[] Formats =
     [
@@ -69,7 +79,7 @@ public static class FormatRegistry
                 | Capabilities.Colors | Capabilities.Headings | Capabilities.Lists
                 | Capabilities.Tables | Capabilities.Images | Capabilities.Links
                 | Capabilities.PageSetup),
-            new Lazy<IFormatHandler>(() => new Docx.DocxFormat(), LazyThreadSafetyMode.ExecutionAndPublication)),
+            () => new Docx.DocxFormat()),
 
         new(
             new FormatInfo(
@@ -81,7 +91,7 @@ public static class FormatRegistry
                 | Capabilities.Colors | Capabilities.Headings | Capabilities.Lists
                 | Capabilities.Tables | Capabilities.Images | Capabilities.Links
                 | Capabilities.PageSetup),
-            new Lazy<IFormatHandler>(() => new Odt.OdtFormat(), LazyThreadSafetyMode.ExecutionAndPublication)),
+            () => new Odt.OdtFormat()),
 
         new(
             new FormatInfo(
@@ -105,7 +115,7 @@ public static class FormatRegistry
                 CanWrite: true,
                 Capabilities.CharFormat | Capabilities.Headings | Capabilities.Lists
                 | Capabilities.Tables | Capabilities.Images | Capabilities.Links),
-            new Lazy<IFormatHandler>(() => new Markdown.MarkdownFormat(), LazyThreadSafetyMode.ExecutionAndPublication)),
+            () => new Markdown.MarkdownFormat()),
 
         new(
             new FormatInfo(
@@ -114,18 +124,47 @@ public static class FormatRegistry
                 CanRead: true,
                 CanWrite: true,
                 Capabilities.None),
-            new Lazy<IFormatHandler>(() => new TxtFormat(), LazyThreadSafetyMode.ExecutionAndPublication)),
+            () => new TxtFormat()),
     ];
 
     /// <summary>Every registered format, in dialog order.</summary>
     public static IReadOnlyList<FormatInfo> All { get; } = Formats.Select(f => f.Info).ToList();
 
-    /// <summary>The handler for an extension, created on first use.</summary>
-    public static IFormatHandler? For(string extension)
+    /// <summary>What the registry knows about an extension.</summary>
+    public enum HandlerKind
     {
+        /// <summary>No format in the table claims this extension.</summary>
+        Unsupported,
+
+        /// <summary>A format claims it and a handler does the work.</summary>
+        Handler,
+
+        /// <summary>
+        /// A format claims it and WPF's own converters do the work, on the
+        /// FlowDocument, on the UI thread - which is RTF and only RTF.
+        /// </summary>
+        FlowDocument,
+    }
+
+    /// <summary>
+    /// The handler for an extension, created on first use, and which of the
+    /// three answers above this is.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="For"/> returns the same <c>null</c> for "this program cannot
+    /// open that" and "that is handled somewhere else", and a caller who
+    /// forgets the difference turns the second into the first - a message
+    /// saying .rtf cannot be opened, which would be untrue (IA-062). This
+    /// overload makes the distinction part of the answer rather than something
+    /// to remember, and is what the open and save paths use.
+    /// </remarks>
+    public static HandlerKind Lookup(string extension, out IFormatHandler? handler)
+    {
+        handler = null;
+
         if (string.IsNullOrWhiteSpace(extension))
         {
-            return null;
+            return HandlerKind.Unsupported;
         }
 
         var wanted = Normalize(extension);
@@ -136,12 +175,30 @@ public static class FormatRegistry
             {
                 if (string.Equals(candidate, wanted, StringComparison.OrdinalIgnoreCase))
                 {
-                    return format.Handler?.Value;
+                    if (format.Info.HandledOnTheFlowDocument)
+                    {
+                        return HandlerKind.FlowDocument;
+                    }
+
+                    handler = format.Handler?.Invoke();
+                    return handler is null ? HandlerKind.Unsupported : HandlerKind.Handler;
                 }
             }
         }
 
-        return null;
+        return HandlerKind.Unsupported;
+    }
+
+    /// <summary>The handler for an extension, created on first use.</summary>
+    /// <remarks>
+    /// Prefer <see cref="Lookup"/> at a new call site: this returns
+    /// <c>null</c> both for a format nothing can open and for one handled on
+    /// the FlowDocument.
+    /// </remarks>
+    public static IFormatHandler? For(string extension)
+    {
+        Lookup(extension, out var handler);
+        return handler;
     }
 
     /// <summary>The format for an extension, without creating its handler.</summary>

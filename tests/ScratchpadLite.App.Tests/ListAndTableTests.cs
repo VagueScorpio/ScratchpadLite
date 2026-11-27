@@ -332,6 +332,61 @@ public class ListAndTableTests(ITestOutputHelper output)
         Assert.All(table.Rows, row => Assert.Equal(3, row.Count));
     }
 
+    /// <summary>
+    /// A row inserted below a vertically merged cell grows that cell, and the
+    /// new row gets the right number of cells (audit IA-038).
+    /// </summary>
+    /// <remarks>
+    /// The boundary the old code compared against excluded the caret's own
+    /// row, so a cell merged downwards FROM the caret never grew: the table
+    /// visibly deformed on an everyday editing action and its structure was
+    /// then inconsistent for whatever came next. The same comparison also
+    /// grew cells that merely ended at the caret's row, which the new row
+    /// sits after.
+    /// </remarks>
+    [Fact]
+    public void ARowInsertedInsideAVerticalMergeGrowsIt()
+    {
+        var ir = InEditor(editor =>
+        {
+            // Three rows, three columns, with the first column's top two cells
+            // merged vertically. Built by hand rather than through Merge: a
+            // selection from (0,0) to (1,0) necessarily passes through (0,1)
+            // and (0,2), so Merge would make a 2-wide block and this test
+            // would be about something else. What matters here is a table that
+            // HAS a vertical span, not how it got one.
+            TableCommands.Insert(editor, 3, 3, borders: true);
+
+            var rows = FirstTable(editor).RowGroups[0].Rows;
+
+            rows[0].Cells[0].RowSpan = 2;
+            rows[1].Cells.RemoveAt(0);
+
+            // Caret in the merged cell, then insert a row below it - inside
+            // its own span.
+            editor.CaretPosition = rows[0].Cells[0].ContentStart;
+
+            TableCommands.InsertRow(editor, above: false);
+        });
+
+        var table = Assert.IsType<IrTable>(Assert.Single(ir.Blocks, b => b is IrTable));
+
+        var shape = string.Join(
+            " | ",
+            table.Rows.Select(r => string.Join(
+                ",", r.Select(c => $"{c.ColSpan}x{c.RowSpan}"))));
+
+        Assert.Equal(4, table.Rows.Count);
+
+        // The merge started at row 0 spanning 2, and the new row went inside
+        // it, so it now spans 3.
+        Assert.True(table.Rows[0][0].RowSpan == 3, $"row spans are: {shape}");
+
+        // The new row's first column is covered by that span, so it carries
+        // two cells of its own out of three.
+        Assert.True(table.Rows[1].Count == 2, $"row shapes are: {shape}");
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

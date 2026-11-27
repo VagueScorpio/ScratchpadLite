@@ -34,6 +34,26 @@ public partial class App : Application
         // ---- Before the first frame. Keep this list short. ----
         _options = CommandLineOptions.Parse(e.Args);
 
+        // 0. Crash handlers, before anything that can crash.
+        //
+        //    These used to be installed at step 3, after the mutex claim and
+        //    after AppPaths.Initialize - and Initialize is the single most
+        //    likely thing here to throw, because it probes the program folder
+        //    for writability and creates subfolders. A read-only folder, a
+        //    disconnected USB stick or a path the user has no rights to
+        //    produced a raw .NET crash with no log line and no message, which
+        //    is precisely the case these handlers exist for.
+        //
+        //    Logging needs AppPaths for its folder, so a failure this early
+        //    may have nowhere good to write - but the handler still runs, the
+        //    user still gets told, and the process still ends tidily. That is
+        //    strictly better than the alternative.
+        Log.MinLevel = _options.Debug ? LogLevel.Debug : LogLevel.Info;
+
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+
         // 1. Single instance (Section 6.15). One mutex, which is all the
         //    startup path can afford: whether to act on the answer needs the
         //    settings, and the settings need the paths, so the claim happens
@@ -48,8 +68,30 @@ public partial class App : Application
 
         AppPaths.Initialize();
 
-        // 3. Crash handlers. The log file opens lazily on its first write.
-        Log.MinLevel = _options.Debug ? LogLevel.Debug : LogLevel.Info;
+        // 3. Crash handlers are at step 0 now. The log file opens lazily on its
+        //    first write, so nothing here had to move with them.
+
+        // 3a. Anything on the command line that was not understood. Said out
+        //     loud here rather than dropped: an option given without its value
+        //     used to be discarded in silence, so --font-licenses with no path
+        //     opened an editor window and build.ps1 waited for a file that was
+        //     never going to arrive (IA-063). A stray argument is only logged,
+        //     because it should not stop the editor opening.
+        if (_options.Problems.Count > 0)
+        {
+            foreach (var problem in _options.Problems)
+            {
+                Log.Warn($"command line: {problem}");
+            }
+
+            if (_options.IncompleteOption)
+            {
+                Log.Error("Nothing was done: an option was given without the value it needs.");
+                Shutdown(2);
+
+                return;
+            }
+        }
 
         // A build-script errand rather than a launch: read the fonts' licence
         // names, write the file and leave. No window, no theme, no settings
@@ -59,9 +101,6 @@ public partial class App : Application
             WriteFontLicensesAndExit(licensesPath);
             return;
         }
-        DispatcherUnhandledException += OnDispatcherUnhandledException;
-        AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
-        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
         // 4. Settings.
         _settings = Settings.Load(AppPaths.SettingsFile);
@@ -163,15 +202,26 @@ public partial class App : Application
             return;
         }
 
-        // 8. Fonts: read the index, register what is cached, then check the
-        //    folder and process only what changed.   Phase 2
-        //    FontRegistry.StartBackgroundPreparation();
-
-        // 9. Recovery: offer anything a crash left behind.   Phase 8
-        // 10. Spell check for open editors.                  Phase 7
-        // 11. The recovery timer, and AutoSave if it is on.  Phase 8
-
-        Log.Debug("first frame complete; background preparation would start here");
+        // Steps 8 to 11 are not here, and the comment that used to say they
+        // were "kept out of startup" and then listed them as commented-out
+        // placeholders was wrong twice over (IA-112). They are real, they are
+        // built, and they live where the window can reach the editors they
+        // act on:
+        //
+        //   8. Fonts            MainWindow.xaml.cs, on ContentRendered
+        //   9. Recovery offer   MainWindow.Session.cs
+        //  10. Spell check      MainWindow.Session.cs
+        //  11. The timers       MainWindow.Session.cs
+        //
+        // MainWindow subscribes to ContentRendered in its own constructor,
+        // which runs before this class subscribes - so the old log line
+        // saying background preparation "would start here" was printed after
+        // it had already started. A future session following that comment
+        // would have added the font work a second time.
+        //
+        // What is left for this handler is step 7 above, which has to be here
+        // because the measurement is the application's own, not the window's.
+        Log.Debug("first frame complete");
     }
 
     protected override void OnExit(ExitEventArgs e)

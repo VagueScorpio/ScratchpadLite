@@ -399,19 +399,46 @@ public class AutoSaveTests : IDisposable
             var autoSave = new AutoSave { Enabled = true };
 
             autoSave.Start(AutoSave.MinIntervalSeconds);
+            Assert.NotNull(autoSave.Interval);
+
             autoSave.Stop();
+
+            // The name is a claim about state, and this test used to read no
+            // state at all: a Stop that left a DispatcherTimer running - the
+            // exact bug the name describes - would have passed it (IA-195).
+            Assert.Null(autoSave.Interval);
 
             // Stopping twice is what a Preferences change followed by an exit
             // does, and it must not throw.
             autoSave.Stop();
+            Assert.Null(autoSave.Interval);
         });
 
-    [Fact]
-    public void TheIntervalHasAFloorAndACeiling()
-    {
-        Assert.True(AutoSave.MinIntervalSeconds > 0);
-        Assert.True(AutoSave.MaxIntervalSeconds >= 30 * 60);
-    }
+    /// <summary>The clamp Start applies, not the constants it uses.</summary>
+    /// <remarks>See RecoveryTests.TheIntervalIsClampedRatherThanTakenLiterally (IA-200).</remarks>
+    [StaFact]
+    public void TheIntervalHasAFloorAndACeiling() =>
+        AppHost.Run(() =>
+        {
+            var autoSave = new AutoSave();
+
+            try
+            {
+                autoSave.Start(0);
+                Assert.Equal(
+                    TimeSpan.FromSeconds(AutoSave.MinIntervalSeconds), autoSave.Interval);
+
+                autoSave.Start(int.MaxValue);
+                Assert.Equal(
+                    TimeSpan.FromSeconds(AutoSave.MaxIntervalSeconds), autoSave.Interval);
+            }
+            finally
+            {
+                autoSave.Stop();
+            }
+
+            Assert.Null(autoSave.Interval);
+        });
 
     [Fact]
     public void TheIdlePauseIsTheTwoSecondsSection613PointTwoAsksFor() =>

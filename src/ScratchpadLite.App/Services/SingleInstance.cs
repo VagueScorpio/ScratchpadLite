@@ -52,6 +52,19 @@ internal static class SingleInstance
     private static Mutex? _mutex;
 
     private static Thread? _listener;
+
+    /// <summary>
+    /// The listening thread's id, or null when nothing is listening.
+    /// </summary>
+    /// <remarks>
+    /// Exposed so <c>StartListeningTwiceIsHarmless</c> can say what "harmless"
+    /// means: the second call left the first thread in place rather than
+    /// starting a second one. The test used to be two calls and no assertion,
+    /// so a second listener - two copies racing for the same pipe name, which
+    /// is the bug the early return exists to prevent - would have passed it
+    /// (IA-195).
+    /// </remarks>
+    internal static int? ListenerThreadId => _listener?.ManagedThreadId;
     private static CancellationTokenSource? _stop;
 
     /// <summary>
@@ -197,12 +210,24 @@ internal static class SingleInstance
         }
     }
 
+    /// <summary>
+    /// One delivery from another copy: the paths it sent, and how many it sent
+    /// that this one would not accept.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="Dropped"/> exists because the sending copy has already
+    /// reported success and shut down by the time anything here can object
+    /// (IA-113), so the receiving window is the only place left that can tell
+    /// the user why nothing opened.
+    /// </remarks>
+    internal sealed record Batch(IReadOnlyList<string> Files, int Dropped);
+
     /// <summary>Starts the pipe listener. Raised on the UI thread for each delivery.</summary>
     /// <remarks>
     /// On a background thread, so a window that nobody is sending anything to
     /// pays nothing for the ability to receive it (Section 6.15).
     /// </remarks>
-    internal static void StartListening(Action<IReadOnlyList<string>> onFilesReceived)
+    internal static void StartListening(Action<Batch> onFilesReceived)
     {
         ArgumentNullException.ThrowIfNull(onFilesReceived);
 
@@ -248,8 +273,25 @@ internal static class SingleInstance
         _listener = null;
     }
 
-    private static void Listen(Action<IReadOnlyList<string>> onFilesReceived, CancellationToken token)
+    /// <summary>
+    /// How many times in a row the pipe may fail to open before this gives up.
+    /// </summary>
+    /// <remarks>
+    /// The pipe allows one server instance. When a second copy cannot reach the
+    /// first within three seconds it shows its own window and calls
+    /// StartListening anyway - and CreateServer then throws IOException at once
+    /// because the first copy still owns the name. The loop caught it, logged a
+    /// warning, and came straight back with no delay and no limit: one core
+    /// pegged for the life of the process and a log file growing by megabytes a
+    /// second. Which, with one undeletable old log file, is also how all
+    /// logging gets switched off.
+    /// </remarks>
+    private const int MaxConsecutivePipeFailures = 5;
+
+    private static void Listen(Action<Batch> onFilesReceived, CancellationToken token)
     {
+        var failures = 0;
+
         while (!token.IsCancellationRequested)
         {
             try
@@ -263,7 +305,11 @@ internal static class SingleInstance
                     return;
                 }
 
-                var files = ReadBatch(server);
+                // A connection was served, so whatever was wrong before is not
+                // wrong any more.
+                failures = 0;
+
+                var batch = ReadBatch(server);
 
                 // An empty batch is delivered too: it means "come to the
                 // front", which is what a second launch with no files on its
@@ -275,7 +321,7 @@ internal static class SingleInstance
                     return;
                 }
 
-                dispatcher.BeginInvoke(() => onFilesReceived(files));
+                dispatcher.BeginInvoke(() => onFilesReceived(batch));
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or UnauthorizedAccessException)
             {
@@ -284,7 +330,26 @@ internal static class SingleInstance
                     return;
                 }
 
+                failures++;
+
+                if (failures >= MaxConsecutivePipeFailures)
+                {
+                    // Almost always a second copy that could not reach the
+                    // first and cannot own the pipe either. It does not need to
+                    // listen at all - it just needs to stop asking.
+                    Log.Warn(
+                        $"the single-instance pipe failed {failures} times in a row and will not be "
+                        + $"reopened ({ex.GetType().Name}); this copy will not accept forwarded files");
+
+                    return;
+                }
+
                 Log.Warn($"the single-instance pipe failed and will be reopened ({ex.GetType().Name})");
+
+                // Backs off rather than spinning. Without this the retry was
+                // immediate, so a failure that persists burned a core and
+                // wrote a log line per iteration.
+                token.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(250 * failures));
             }
             catch (Exception ex)
             {
@@ -307,12 +372,13 @@ internal static class SingleInstance
     /// checks that each path is a file that exists before opening it. The pipe
     /// is restricted to this user, which is what makes that enough.
     /// </remarks>
-    private static List<string> ReadBatch(Stream stream)
+    private static Batch ReadBatch(Stream stream)
     {
         const int maxFiles = 64;
         const int maxLength = 1024;
 
         var files = new List<string>();
+        var dropped = 0;
 
         using var reader = new StreamReader(
             stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), detectEncodingFromByteOrderMarks: false);
@@ -324,13 +390,29 @@ internal static class SingleInstance
                 break;
             }
 
-            if (line.Length <= maxLength)
+            // Said out loud rather than dropped (IA-113). The cap is right -
+            // this is data from another process - but the sending copy has
+            // already logged "handed 1 file(s) to the running copy" and shut
+            // itself down, so a silent discard here meant double-clicking a
+            // file in a deeply nested folder did nothing at all: no window
+            // change, no message, and nothing in either log. The manifest
+            // declares longPathAware, so paths past 260 characters are
+            // reachable.
+            if (line.Length > maxLength)
             {
-                files.Add(line);
+                Log.Warn(
+                    $"a forwarded path was {line.Length} characters, over the {maxLength} "
+                    + "limit, and was not opened");
+
+                dropped++;
+
+                continue;
             }
+
+            files.Add(line);
         }
 
-        return files;
+        return new Batch(files, dropped);
     }
 
     private static NamedPipeServerStream CreateServer()

@@ -8,6 +8,9 @@ underneath. Old entries are never removed.
 Contents
 --------
 
+  v1.12 2026-11-19  Inspection audit: crashes, silent data loss, guards
+                    (second pass 2026-11-26: the rest of the report;
+                     third pass 2026-11-27: the last 21, and two it had missed)
   v1.11 2026-11-18  Outside audit: dead code, duplication, footprint
   (n/a) 2026-11-14  A font bundle for the QA pass
   (n/a) 2026-11-14  RELEASE_ACCEPTANCE.md, and a checklist correction
@@ -25,6 +28,917 @@ Contents
   v1.2  2026-11-08  Phase 2: fonts
   v1.1  2026-11-08  Phase 1: editor core
   v1.0  2026-11-08  Phase 0: skeleton and pipeline
+--------------------------------------------------------------------------------
+v1.12  -  2026-11-19  -  Inspection audit: crashes, silent data loss, guards
+--------------------------------------------------------------------------------
+
+What
+  An outside line-by-line inspection of the whole project - 214 files read as
+  code, 61,409 lines - found 237 defects. This entry covers 86 of them - 85 fixed
+  and one disproved: every
+  one of the 46 High findings, 9 of the 11 Critical, and 30 Medium. The report
+  is audit/AUDIT_REPORT_v1.0.md, with every finding's evidence, and the raw
+  per-batch reports beside it. The audit folder is not shipped.
+
+  Process deaths, all four of them reachable by opening a file:
+    - A ten-byte Type 1 charstring whose seac names itself recursed forever.
+      The guard tested an instance field while the recursion went back through
+      a static method that made a fresh one, so it could never fire; the
+      parameter that would have worked was passed in and discarded.
+    - Nothing capped how deeply blocks nest. Limits.MaxBlockDepth and an
+      iterative CheckDepth now run where a file becomes IR.
+    - An .odt collected table rows with Descendants instead of Elements, so a
+      nested table's rows became the outer table's too. 736 bytes produced
+      16,777,215 rows and 8,388,608 copies of one paragraph.
+    - A run size of zero from a document reached WPF's FontSize unguarded.
+
+  Silent loss of work, with the interface reporting success:
+    - FileOps.Swap treated "the replace failed but the temp file is gone" as a
+      save. The caller then cleared the dirty flag and deleted the recovery
+      copy while the file still held the old content.
+    - A pending tab cleared its path before discovering the read could not run,
+      leaving an empty editor holding a real file name.
+    - A failed open re-pointed the tab at the new file while still showing the
+      old document, with the new file's change stamp.
+    - "Save as DOCX instead" replaced an existing .docx with no prompt.
+
+  Guards that were not running:
+    - A .docx was never checked against the archive limits at all. CheckZip had
+      two call sites in the repository and neither was in the DOCX reader.
+    - Its one embedded-font size check sat behind if (stream.CanSeek), which an
+      OpenXML part stream reports false for every time.
+    - There was no image size limit of any kind. Both readers buffered an image
+      entry whole.
+    - CheckZip itself had no test anywhere in the solution.
+
+  Also: a number typed into data/styles.json crashed the app on every launch
+  with no way back from inside it; formatting marks spun the layout engine at
+  roughly 750,000 passes a second for as long as they were on; two font
+  preparation passes could run at once over one unsynchronised index the UI
+  enumerates; auto table columns round-tripped to zero width; and four
+  settings the Preferences dialog has always shown and saved were read by
+  nothing.
+
+  Editing, where the damage was quiet rather than loud:
+    - Opening Format, Paragraph and pressing OK without changing anything
+      collapsed the spacing of every selected paragraph. A paragraph's margin
+      starts as Thickness(NaN), which is auto; that was being read as 0, shown
+      as 0, and written back as an explicit 0. The comment on the conversion
+      said the layout "draws auto as no margin", and it does not: three
+      paragraphs occupy 106.4 DIP with auto margins and 63.8 with zeros.
+    - Find recorded the needle's length rather than the match's, so Replace on
+      accented or German text removed the wrong number of characters; and the
+      scan advanced one character at a time, returning overlapping matches that
+      Replace All then worked through. Fixing that exposed a second fault:
+      touching matches share a TextPointer, so "aaaa" with "aa" to "b" came out
+      as "b" and reported 2. Replace All now works from captured offsets.
+    - Paste as Plain Text put literal CR and LF characters into a single run
+      instead of making paragraphs.
+    - A crafted table span - an unbounded integer from the document - sized a
+      grid allocation, and a picture's byte limit said nothing about its pixel
+      count, so a 40 KB PNG could declare 50,000 by 50,000.
+
+  Fonts: the CFF writer emitted two exponent markers for any real number
+  needing a negative one, which is every FontMatrix entry for a font with
+  unitsPerEm above 10,000; two unchecked ushort casts wrapped past 65,535
+  glyphs and produced a valid CFF describing the wrong font; callothersubr
+  sized a list from an argument count the charstring supplies, and collected
+  those arguments quadratically; and the .afm beside a font was read with no
+  size limit while the font itself had one.
+
+  Formats, where the round trip was the problem rather than the proof:
+    - A fenced Markdown code block was written from the inline-escaped text.
+      Markdown takes fenced content literally, so the escapes showed up as
+      backslashes in the user's own code - and since the reader rightly does
+      not unescape a fence, the next save escaped those backslashes again.
+      Code holding ``` could also close its own block and leave the rest of the
+      document to be read as Markdown.
+    - The .odt writer emitted a page layout and nothing that referred to it.
+      ODF applies page geometry through a master page, so every reader except
+      this one fell back to its own default: A4 landscape with custom margins
+      opened as Letter portrait in LibreOffice. This program's reader looks the
+      layout up directly, which is exactly why the round-trip tests were
+      content. The new test asserts the ODF structure instead.
+    - data/styles.json reached the .docx handler and no other, because the one
+      place that assigns it tested for DocxFormat by name. The same document
+      saved as .odt or .md came back formatted differently with nothing to
+      explain why. An IStyledFormat interface now makes that a compile-time
+      matter rather than something to remember.
+    - Selecting several bullets and changing their spacing or indents changed
+      only the first, because the walk followed Block.NextBlock, which cannot
+      leave the ListItem that holds it. The same walk ended by looking out for
+      the selection's last paragraph by reference, so when that paragraph was
+      not in the chain it ran on past the selection.
+
+  Fonts, continued: a Mac container's per-resource size cap bounded nothing,
+  since any number of resources could each sit under it and two references
+  could point at the same bytes; the Type 1 conversion had no budget for what
+  it PRODUCED, only for what it read; ReadNumbers returned fewer values than
+  asked for while three callers indexed fixed positions in the result; and
+  deleting one of two copies of a font hid the survivor for two launches,
+  because duplicates were marked before missing files were pruned.
+
+  Two things were made structural rather than remembered. A format that reads a
+  zip now declares IPackagedFormat and inherits Section 7.5's archive guards at
+  the dispatch boundary, instead of each reader having to call them - which is
+  how DOCX came to have none. And a format that needs the style sheet declares
+  IStyledFormat, so the compiler notices a handler nobody wired up. Both
+  replace a type test by name, which is the shape the original defects took.
+
+  The per-file font timeout now exists for every decoder. The ten-second limit
+  was created for each file and then handed only to the zip path, so for a TTF,
+  a WOFF or a Type 1 it did not apply at all; the token is threaded through and
+  the Type 1 converter checks it once per glyph.
+
+  Plain text, where the loss was quiet and permanent:
+    - A .txt was split with ReplaceLineEndings, which also replaces the form
+      feed, NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR. Those became paragraph
+      breaks and were written back as CRLF, so the character was gone. A form
+      feed is the conventional page separator in plain text, so this was not a
+      hypothetical file. It now splits on CRLF, LF and a lone CR, and nothing
+      else.
+    - A UTF-16 .txt was read correctly, had its encoding recorded in the
+      document, and was then written back as UTF-8 regardless. It is kept now.
+      Windows-1252 is deliberately not kept: that read was a guess the reader
+      warns about, and writing 1252 back would drop any character the user has
+      since typed that 1252 cannot hold.
+
+  Page setup: a Tabloid document was laid out and printed at Letter size,
+  because Printing's paper table had four entries while the IR and both readers
+  support five. And opening Page Setup on such a document selected Letter with
+  nothing to say so, then wrote Letter over the real page size on OK. The table
+  is complete now and the dialog keeps a paper the app knows. A paper the app
+  does NOT know - "Executive" from someone else's word processor - still falls
+  back to Letter, because keeping it would leave the document claiming a size
+  that would be rendered as Letter anyway. There was already a test saying so,
+  and it caught the first version of this fix being too broad.
+
+  The status bar's line number was counted by walking the document's top-level
+  blocks, so a paragraph inside a list item or a table cell never matched and
+  the number shown was the total block count plus one - meaningless. Every
+  paragraph of a list also counted as the single List block holding it. It now
+  counts paragraphs in document order through lists and cells, lazily so it
+  stops at the caret.
+
+  Logging lost lines to a second running copy and grew without a real bound.
+  Appending used File.AppendAllText, which opens with FileShare.Read, so a
+  second copy writing at the same moment took a sharing violation that the
+  caller's catch swallows - the line vanished in silence, and five
+  --measure-startup launches from build.ps1 are exactly that case. Appending
+  through a FileStream with FileShare.ReadWrite lets both copies write. And
+  pruning was bounded only by seven days, so an afternoon of rolling at a
+  megabyte each left dozens of files all inside the cutoff; there is a count
+  limit now as well.
+
+  The About window was dead code. All of it - XAML, code-behind, a facts grid -
+  never constructed by anything, while Help, About showed a MessageBox built
+  from the same information. This was not a close call between two designs: the
+  window shows everything the message box did plus the program folder and the
+  reason portable mode is off, its text can be selected and copied, which is
+  the entire point of showing someone a folder path they may need to quote, and
+  it is themed. The message box also duplicated the version lookup the window
+  already had. Help, About now opens the window.
+
+  Reading a .txt grew its buffer by doubling and cast the length to int with
+  nothing in the way, so a file over 2 GB would have produced a negative span
+  length. Callers inside the app check the 200 MB document limit first, but the
+  method is public and does not get to assume that. The deeper cost - the
+  string plus a substring per paragraph - is inherent to reading a document
+  into memory and is left alone.
+
+  A closed document that could not be collected. The picture resize handles
+  live in two static fields, and the adorner holds the editor it was made for.
+  The only thing that ever took them off was deleting a picture, so closing a
+  tab with a picture selected kept that tab's editor and its whole document
+  alive for the life of the process - in an application meant to be left open
+  all day. They now come off when a tab closes and when the active tab changes,
+  the second of which also stops one tab showing another document's handles.
+
+  Two toolbar boxes that got stuck:
+    - The font picker's type-to-filter was set while typing and never cleared,
+      so after narrowing the list to "cour" and picking something, the next
+      time the drop-down opened it still showed only the fonts matching "cour".
+      That reads as most of the fonts having disappeared, with nothing on
+      screen explaining it. Cleared when the drop-down opens, so however it was
+      dismissed the list starts whole.
+    - Escape in the size box blanked it instead of restoring the size, which is
+      the opposite of what the comment directly above it said. Abandoning a
+      half-typed size left the toolbar claiming the text had no size at all.
+      The font picker's Escape had always restored its own value; this now does
+      the same, and a blank box for a selection spanning several sizes is still
+      restored as blank, because there that is the true answer.
+
+  More silent font corruption through unchecked narrowing casts, the same class
+  as the CFF overflow above. A glyph count over 65,535 and a unitsPerEm outside
+  the specification's 16 to 16384 both reached the file through plain (ushort)
+  casts - the count into maxp, hhea and the table set, unitsPerEm into head.
+  Neither failed: a wrapped value produces a structurally valid font describing
+  the wrong thing. Both are checked in Build, which is the only way in, with
+  the 65,535 boundary tested explicitly because refusing a legal value for
+  being one too many is the mistake the zip reader was making. usWeightClass
+  is clamped to its legal 1 to 1000 rather than cast, because unlike the glyph
+  count a strange weight number still describes a usable font.
+
+  The licence generator read every file in fonts/ whole with no size limit. It
+  is a build-time errand over the user's own folder, so the files are not
+  hostile - but a large file dropped there by accident took the build down with
+  an OutOfMemoryException that nothing catches, and fonts/ is exactly where a
+  user puts files without this program's say-so. The existing catch already
+  listed FileTooLargeException, so an oversized font now becomes a row in the
+  report instead.
+
+  Two more things that were right for one case and wrong for the general one:
+    - Strikethrough read the text decorations once for the whole selection and
+      applied one collection over all of it. Over a MIXED selection
+      GetPropertyValue returns UnsetValue, which casts to null and was read as
+      "no decorations" - so striking through a selection that was partly
+      underlined replaced the underline with a strikethrough and the underline
+      was gone from the lot. It now walks the runs, each keeping its own other
+      decorations, which is what Change Case a few hundred lines away has
+      always done.
+    - The custom dictionary's header was the literal "#LID 1033" - en-US -
+      whatever language the document was in. Windows reads that header to
+      decide which language a custom dictionary belongs to, so a word added
+      while writing German was filed under English: it stayed underlined, and
+      adding it again did nothing because it was already there under the wrong
+      language. The header now carries the editor's own language, and the real
+      LCIDs are asserted rather than assumed - 1031 for German, 1036 French,
+      2057 en-GB, 3082 Spanish - with the no-language tag and anything Windows
+      does not recognise still falling back to en-US.
+
+  A comment that asserted a feature the code did not have. Resizing a picture
+  was supposed to put one undo entry on the stack for the whole drag; the
+  method that claimed to do it read the final width and height and assigned
+  them straight back inside a change block. Assigning a property the value it
+  already holds records nothing - and the same remark's first sentence explains
+  why nothing could have been recorded anyway, since a RichTextBox does not
+  track a property set on a UIElement it merely hosts. So the method did
+  nothing whatsoever under a comment saying Ctrl+Z worked. It now marks the
+  document changed, which the drag otherwise would not, and the limitation is
+  written into USER_GUIDE.md as item 9 instead of being contradicted in a
+  comment. Making the resize undoable needs the adorner to keep its own undo
+  entry, which is a feature rather than a repair, and is deferred.
+
+  One finding turned out not to be a defect, and an existing test caught me
+  before the "fix" shipped. IA-154 says Ctrl+K just after a link silently
+  retargets that link instead of making a new one. The mechanism is real - the
+  lookup deliberately treats a caret beside a link as inside it, so Edit Link
+  and Remove Link work right after one is made - but "silently" does not
+  survive checking: the Ctrl+K dialog is filled from the same lenient lookup,
+  so it opens showing that link's address and text and the user confirms it.
+  Making the insert path stricter than the dialog, which is what the fix did,
+  would have shown the old link while creating a new one: a real defect
+  introduced to repair one that was not there. Reverted, with the reasoning
+  left in the source so nobody repeats it.
+
+  Embedding silently did not embed. FontEmbedding.ForSave compared family
+  names case-sensitively, while the filter three lines below it in the same
+  method did not - so a run asking for "calibri" never matched a carried face
+  recorded as "Calibri", and the font quietly failed to travel with the
+  document, which is the one thing the feature exists to do. The same mismatch
+  also let one family be embedded twice under two spellings.
+
+  No existing test could have found it, for a reason worth writing down: the
+  helper every test in FontEmbeddingSaveTests uses to build a document's
+  FontsUsed makes a case-INSENSITIVE set, while the readers build a plain
+  HashSet<string>, which is case-sensitive. Every test handed that method a
+  kinder input than the program ever does, so the comparison under test was
+  never reached. A test helper more permissive than production is invisible:
+  it all looks like coverage.
+
+  Also in the fonts: a WOFF2 contour declaring zero points produced a glyph
+  claiming 65,536 of them, because the running total stayed at zero and
+  "total - 1" cast to ushort is 65535.
+
+  Three limits that bounded the wrong thing:
+    - Section 6.10's two-second cap on a regular expression is handed to the
+      Regex constructor, which applies it to each match attempt. Find runs the
+      pattern once per paragraph, so a document of ten thousand paragraphs gave
+      a pathological pattern ten thousand separate two-second budgets - five
+      and a half hours on the UI thread, with the two-second rule nominally
+      satisfied the whole time. A whole-search budget now sits beside it.
+    - The font cache read a name straight out of index.json, which is a file on
+      disk that anything can edit. Remove had always guarded against a name
+      with a path in it; TryRead had not. This was not theoretical: with the
+      guard removed, one of the four test cases comes back with real file
+      contents.
+    - The zip font reader sized its buffer from entry.Length - the number the
+      comment two lines below it says must not be trusted - so an entry
+      declaring 50 MB took a 50 MB allocation before reading a byte, and an
+      archive of ten thousand such entries did it ten thousand times. The same
+      loop also rejected an entry of exactly the 50 MB limit, because it threw
+      the moment the budget reached zero rather than asking whether anything
+      was left.
+
+  A security prompt that hid the thing it was asking about. Section 7.5 says a
+  link scheme beyond http, https and mailto must be shown in full and confirmed
+  first. The confirmation cut the address at 200 characters from the front,
+  under a comment claiming the full address was shown - so a target padded past
+  200 characters displayed a harmless-looking prefix and hid what Windows would
+  actually be handed. The dialog existed to let someone judge the address and
+  removed the part worth judging. Both ends are kept now, with a count of what
+  sits between them, because a 4,000-character address genuinely cannot be
+  shown whole in a message box.
+
+  Page Setup accepted margins wider than the page. The four-inch cap is per
+  margin and says nothing about the pair, so four inches left and four inches
+  right passed every check on A5 - which is 5.83 inches across - and produced a
+  document with no width to write in. Each pair is now checked against the
+  paper that is actually selected, orientation included. Six inches of margin
+  is still fine on Letter and refused on A5, which is the point: the limit has
+  to come from the paper rather than from a constant.
+
+  Logging switched itself off. Pruning old logs happened inside the same try as
+  the write, and the "already pruned" flag was set only after pruning
+  succeeded - so one old log file that could not be deleted, because another
+  copy of the app held it open, lost that log line AND every later one, for the
+  life of the process and every run after it. The flag is set first now and
+  each delete is guarded on its own. This is what the crash handlers write to.
+
+  Startup and shutdown: a missing embedded style sheet killed a static
+  initializer rather than falling back, against its own comment; a second copy
+  that could not reach the first spun a thread at 100% for the life of the
+  process, writing a log line per iteration; the Windows theme-change handler
+  mutated WPF resources from the wrong thread; and writing the default
+  styles.json was not atomic, so a crash mid-copy left a file that would never
+  parse and, by that method's own contract, never be rewritten.
+
+Why
+  The test suite was green - 987 passing, 0 failed, 0 warnings - while every
+  one of the crashes above was reachable by opening a file. That is not an
+  accident of effort. Hostile-input tests are ~14% of the suite and they sit
+  almost entirely in the font decoders: DocxTests has one in twenty-seven, and
+  its assertion is ThrowsAny on the string "this is not a zip at all". The
+  document readers, where untrusted files actually arrive, were covered by
+  round trips - which CLAUDE.md already warns "only proves this program agrees
+  with itself". The auto-column defect is that warning caught in the act:
+  builder and walker agreed with each other on a wrong answer and the round
+  trip passed.
+
+  A StackOverflowException cannot be caught in .NET. The crash handlers, the
+  recovery snapshot, and every other tab's unsaved work go with the process,
+  with no dialog and no log line. That is why the depth cap is enforced once,
+  where a file becomes IR, rather than in each of the nine walkers that would
+  otherwise each need their own.
+
+How
+  Verified rather than assumed, which is the habit CLAUDE.md asks for:
+    - The seac harness that produced exit -1073741571 with 1,072 repeated
+      frames now returns normally.
+    - The ODT harness: 24 levels was 91,104 ms and 8,388,608 copies; it is now
+      0 ms, 24 rows, 1 copy, which is the correct answer.
+    - The depth check is iterative on purpose and is tested against 20,000
+      levels, five times the deepest death measured: a recursive checker would
+      die on the document it was there to report.
+    - The formatting-marks test was written twice. The first counted layout
+      passes on an idle window and passed with the fix removed - the same
+      toothless shape the audit criticises elsewhere - so it was replaced with
+      one that tests the decision: 200 repaint requests without the guard, 0
+      with it, plus an assertion that the marks still follow the text.
+
+    - The CFF number tests are the first CffWriter has ever had, and three of
+      the eight fail with the fix removed.
+
+  Eighty-eight tests added and five strengthened, including the first for
+  CheckZip and the first for CffWriter. Nothing removed, nothing weakened: 987
+  passing before, 1,075 after. Twenty-one fixes were proved by taking them out
+  again and watching a test fail - IA-001, IA-003, IA-007, IA-020, IA-022,
+  IA-030, IA-033, IA-034, IA-038, IA-126, IA-127, IA-147 and IA-163.
+
+  The ODT reader also has its first tests that do not go through this program's
+  writer. The packages are built by hand, so the expected answer comes from the
+  ODF specification; three of the four fail with the Descendants fix removed,
+  reporting 4, 8 and 12 rows where there should be one. A round trip never
+  could, because the writer does not produce the shape that triggers it - which
+  is the whole of why that defect reached a release.
+
+  Three tests named "refused rather than crashing" now assert that the failure
+  is one the open path can explain, instead of that something was thrown:
+  ThrowsAny&lt;Exception&gt; is satisfied by a NullReferenceException, so a test
+  promising a refusal passed when the reader crashed.
+
+  The suite also stopped running against the real folders. A module initializer
+  in each test project points AppPaths at a temp directory, so dotnet test can
+  no longer edit the developer's own settings, recent-files list or font cache,
+  or create files inside fonts/ - the one folder Section 0 says must never be
+  written to. What it wrote there was harmless; the rule exists so that nobody
+  has to check. The same initializer pins the culture to invariant, so the
+  suite no longer fails on a machine that writes 1,5 for one and a half - and
+  because that means culture can no longer be caught by accident, there are now
+  three tests that exercise de-DE, fr-FR and tr-TR on purpose.
+
+  Two tests that asserted almost nothing were strengthened rather than left as
+  coverage: the charstring test now checks what its comment promised - the
+  first byte must be a Type 1 number or a real operator, so a charstring
+  decrypted with the wrong key fails - and the path-traversal test now compares
+  the returned bytes against the exact font that went in, because both of its
+  old assertions were satisfied by a traversal that really did read
+  C:\Windows\Fonts\arial.ttf.
+
+  Two tests had to be thrown away and rewritten, which is worth recording
+  because both were the exact fault the audit criticises elsewhere - a test
+  that passes whether or not the thing works. The formatting-marks test counted
+  layout passes on an idle window and passed with the fix removed. The first
+  ParagraphsIn tests used a detached RichTextBox, where Selection.Select does
+  nothing, and called a command that goes through WPF's own selection
+  formatting rather than the code under test. Reproducing a symptom only works
+  if the symptom reproduces in the test; testing the decision is more reliable
+  and usually cheaper.
+
+  Two findings were held back rather than guessed at, and are recorded as
+  Deferred in the report. Bringing the font index inside its lock is the
+  complete fix for the concurrency finding, but that lock is taken at
+  seventeen sites and the preparation thread holds work across I/O, so doing
+  it blind risks a deadlock in place of a race. Moving the Type 1 charstring
+  tests onto byte fixtures so CI runs them is a test restructuring, not an
+  edit.
+
+  One fix was deliberately kept narrow rather than made general. The USB-stick
+  fallback in FileOps.Swap sat behind PlatformNotSupportedException, which is
+  the Unix implementation's and which Windows never raises - probed against six
+  scenarios on a real exFAT volume without seeing it once. It now triggers on
+  ERROR_NOT_SUPPORTED and ERROR_INVALID_FUNCTION only, not on any IO failure,
+  because the fallback is a delete-then-move and is not atomic the way Replace
+  is: routing a merely locked destination through it would risk the user's file
+  to work around something that is not wrong with the filesystem. No FAT32
+  volume could be mounted to confirm the fallback then succeeds.
+
+  One fix is only half proved, and says so in the report. ParagraphsIn's other
+  fault - running past the end of the selection - is fixed by construction,
+  because the walk is now bounded by a pointer comparison rather than by
+  watching for a particular paragraph. But no arrangement was found that makes
+  the old code overrun inside a test, so the test that remains asserts the
+  property and would not have caught the original fault.
+
+  One of the findings was wrong, and measuring settled it. IA-057 said
+  CLAUDE.md's "twelve fixture-dependent tests step aside" was really twenty.
+  Moving the fixture folder aside and running the suite gives 480 Core tests
+  with fixtures and 468 without - exactly twelve, so the documented figure was
+  right. The twenty the inspector counted are test methods that run and return
+  early; they still report as passed and never change the total, so no count
+  can reveal them. Two different things were both being called "stepping
+  aside". CLAUDE.md now states both numbers and which is which, with the date
+  they were measured and a note not to "correct" the twelve without measuring
+  again. The finding stays in the report with the correction attached, because
+  a finding that turned out to be wrong is worth keeping visible.
+
+  The other 151 findings are still open. Two of those are the Criticals held
+  back above - the font-index lock ordering, where the safe half landed, and
+  the Type 1 test restructuring - and the remaining 149 are Medium, Low, Info
+  or Optimization. No High finding is left unaddressed.
+
+
+Second pass over the same report - 2026-11-26
+---------------------------------------------
+  The entry above closed 85 findings and left 151. This pass closed 128 more,
+  working through the batches in the order they were written. Counted
+  mechanically rather than by recollection: 214 of the 237 findings now have a
+  Fix Log row, 21 have never been touched, and two Criticals are deferred with
+  reasons - 23 open in all.
+
+  v1.12 has not shipped, so this is the same version rather than a new one: one
+  version, one release.
+
+  A fix recorded as Verified was verified against the wrong boundary. IA-002's
+  depth cap runs where a file becomes IR, which guards every walker downstream
+  of the readers - the WPF bridge, the .txt flattener, the lossy-save check -
+  and cannot guard the readers themselves, because they recurse on the
+  document's own nesting before any IR exists. Both the ODT and the DOCX reader
+  were still unprotected, and 20,000 nested text:span elements - a few hundred
+  bytes after deflate - still killed the process. Both readers now count their
+  own recursion against the same limit. The harness that proved IA-002 built a
+  deep IR; nothing built a deep file. With the new guard seven tests pass
+  including the 20,000-level case; with its threshold raised the test host dies
+  with "Test host process crashed : Stack overflow".
+
+  Guards that read the wrong thing. An image's type came from the attacker's
+  own filename inside the package, and an unknown extension defaulted to PNG,
+  so arbitrary bytes labelled image/png reached a WPF decoder and were written
+  back out under the wrong type - while an embedded FONT out of the same
+  archive had been sniffed since Phase 6. Both readers take an image's type
+  from its content now and refuse something that is not an image. A Markdown
+  file's relative image path was checked with a string prefix, so a sibling
+  folder whose name started with the document's folder name passed: for a file
+  in C:\docs\notes, ![](..\notes-private\secret.png) resolved inside
+  C:\docs\notes-private and its bytes were embedded in the open document.
+  CheckEntryName threw FileTooLargeException for a path-traversal attempt, so
+  every catch filter read a traversal as a size refusal and told the user an
+  entry was too large; there is a shared ContentRefusedException base now and
+  the two are distinguishable.
+
+  Three fonts' worth of silent corruption. A WOFF2 whose maxp and transformed
+  glyf disagreed about the glyph count was accepted and cached, and DirectWrite
+  then indexed loca past its end; a transformed glyf beside an untransformed
+  loca was rebuilt from one and served from the other. A WOFF table claiming to
+  compress to more than its original size was taken as stored-as-is and
+  truncated. A cmap for a font mapping U+FFFF got two segments ending at
+  0xFFFF, which breaks the binary search the format defines.
+
+  Type 1, where the interpreter was quietly doing the wrong thing. endchar and
+  seac inside a subroutine ended the subroutine and not the character, so the
+  caller carried on interpreting hint data as drawing commands - and for seac,
+  drew on top of the composite it had just rebuilt. A flex that was never
+  closed left the flag set, and every later move in that glyph went into the
+  flex buffer instead of the outline, so the rest of the glyph vanished. The
+  ordinary Windows Type 1 bundle is .pfb + .pfm + .afm, and the reader returned
+  on the first .pfm it found; a PFM carries no per-glyph widths, so for exactly
+  those fonts the AFM widths this program says should win were never read. When
+  they were read, they were used unscaled - they are defined in 1/1000 em, and
+  the charstrings are in the font's own units, so a 2048-upem font got advances
+  about half what they should be. And a FontMatrix that scales the two axes
+  differently or skews them was rendered as though it did neither; it is
+  refused now, because rendering it wrong in silence was the one option that
+  should have been off the table.
+
+  Ten ways of giving up quietly, in one file. Every bail-out in the Type 1
+  charstring interpreter - depth, fuel, a truncated operand, an unknown
+  operator, a malformed flex, an unresolvable seac - returned with no record of
+  any kind, so a font with truncated charstrings produced partially wrong
+  glyphs under a Font Report line that said "Converted". Carrying on is right:
+  losing a whole font for one bad glyph would be worse. Saying nothing was the
+  defect. The card now reads "Converted - 14 glyphs were incomplete".
+
+  Things the user could see. A tab switch left the previous document's word
+  counts, missing-fonts bar and AutoSave tooltip on screen - three statements
+  about a document that had stopped being visible, which is worse than showing
+  nothing because it looks right. Double-clicking the format painter turned it
+  off: the toolbar's toggle style is three-state, which is correct for Bold
+  over a mixed selection and meaningless for the painter, so a click cycled
+  false to true to null to false and the second click of a double-click landed
+  on null, where the handler called Cancel - under a tooltip that says
+  double-click keeps it on. Ctrl+S could do nothing at all: SaveAsync's try
+  began after the document walk, which is the riskiest thing in the operation
+  since it reads a FlowDocument the user has been editing, and a throw there
+  went into a discarded Task that is logged at GC finalisation and nowhere
+  else. No dialog, no status line, asterisk still there. Word Count counted
+  top-level blocks, so a whole table was one paragraph and a whole list was
+  one. The AutoSave tooltip never went back to its plain text, because "null
+  keeps the plain explanation" kept the last explanation instead. A new tab
+  opened at the zoom the app launched with rather than the one in front of the
+  user.
+
+  Formats, where a save changed the document. ODT cell borders were detected on
+  two sides of four, so a table whose cells carry only fo:border-bottom - a
+  common header underline, and what LibreOffice writes for some designs - read
+  as borderless and was then written back with fo:border="none": the borders
+  were not mis-read, they were erased. Every table in an ODT was named Table1,
+  which is a document-wide identifier that LibreOffice uses for navigation and
+  formulas and treats duplicates as damage. Embedding this app's own default
+  font produced two style:font-face elements called Calibri, and a reader takes
+  the first - the one with no font file attached - so the feature silently did
+  nothing on the most ordinary document there is. A content.xml automatic style
+  named Standard replaced the real named style for the whole document. A .txt
+  holding exactly one newline saved back empty. A nested table inside a table
+  cell disappeared from a Markdown save without the warning a comment claimed
+  was given. A run of code lines came out as one fence per line.
+
+  The shipped zip is reproducible now. FONT_LICENSES.txt ordered its lists with
+  the current culture, so the file inside the zip whose SHA-256 is published
+  here differed between a Turkish machine and the release machine - and the
+  same file skipped every bundled font it could not open without saying so, in
+  the one document whose stated job is that nobody has to go looking before
+  shipping. Both zips wrote backslash entry names against the ZIP
+  specification. Five of the six shipped documents went out LF against
+  .gitattributes, which states the intent in as many words. The startup
+  "median" was the third smallest of four runs, so every startup figure
+  published in this file is biased upward by roughly half the spread - the old
+  numbers are left as they were measured, because retro-editing them would
+  misreport what was run. Nothing compared the pushed tag to <Version>, so
+  pushing v1.12 without bumping would have produced a release called v1.12
+  carrying v1.11 zips with nothing to notice. app.manifest's second version
+  number had been 1.0.0.0 for eleven releases; the build fails now if it
+  disagrees with Directory.Build.props. And the seven package versions live in
+  one Directory.Packages.props, because three of them were pinned twice and
+  Dependabot grouped the two files into one pull request, which hides that
+  rather than removing it.
+
+  The red-team script that could not tell a refusal from a failure to call. Its
+  Add-Type of a net10.0 assembly cannot work under Windows PowerShell 5.1, so
+  every Limits call threw "Unable to find type", the catch around each one
+  printed that as "REFUSED - ...", and REFUSED reads exactly like the guard
+  working. It never called CheckZip at all, and its headline 8,192x figure came
+  from .NET Framework rather than the shipped runtime. It now refuses to run
+  when the call cannot be made, says why, and reports the measurement it
+  actually takes.
+
+  Two fixes were corrected by something other than their author. The report's
+  recommendation for the WOFF2 loca check named the wrong field - the
+  specification requires its transformLength to be zero, not its original
+  length, which is legitimately the size of the table it stands for - and the
+  first version refused every real WOFF2 in the fixtures. A new test caught the
+  first version of the ODT style-name escaping, where a leading underscore
+  added for NCName validity was not removed on the way back, so "1st Heading"
+  returned as "_1st Heading"; the first character is escaped instead, which
+  keeps Encode and Decode exact inverses.
+
+  Small files written unsafely, and temporary files nobody swept. The recent
+  files list was written straight at the live file by one of its two writers,
+  so a crash mid-write left it truncated, while the other did temp-and-rename
+  by hand with no flush and no cleanup; both go through the same atomic helper
+  the documents use, which was three files away in the same folder. And the
+  temporary file a save puts beside its target - deliberately, so the replace
+  is atomic - survives if the process dies before the swap, and nothing swept
+  for them: every crash during a save, an AutoSave every two minutes or a
+  recovery write every fifteen seconds left a MyLetter.docx.<32 hex>.tmp beside
+  the user's documents. A save now clears the ones in that folder that are a
+  day old, which is late enough not to touch another copy of the app's.
+
+  The recovery net could disarm itself. A document was marked as copied before
+  the write was attempted and the task was discarded, so a transient disk
+  failure left that tab's recovery file stale until the user happened to type
+  in it again. Two ticks could also have two writes in flight for the same
+  file, where the older snapshot could win. Writes are serialised per document
+  now, and the mark is cleared only when the file was actually written.
+
+  Things the user could see, second batch. Change Case computed its casing one
+  RUN at a time, and a run boundary is a formatting boundary rather than a word
+  boundary - so "The" with its first two letters bold title-cased to "ThE", and
+  sentence case started a new capital wherever the formatting changed. Merge
+  Cells acted on a finished mouse drag rather than on what was selected and
+  highlighted, because the drag corners were only ever cleared by the next
+  mouse-down; and the predicate that decides whether Merge is available rebuilt
+  the whole table's grid on every input event, which is per-keystroke work in a
+  document full of tables. Restart and Continue Numbering threw the view to the
+  top of the file, because they move list items between collections - which
+  invalidates every pointer inside them - and did not use the caret-saving
+  helper this file documents for exactly that. Enter on an empty nested bullet
+  reached for a WPF command the same file describes as doing nothing to lists,
+  so the key was swallowed and nothing happened. Tab in a long list re-marked
+  every list in the document, where the comment above it said it did not.
+
+  Dialogs. Ticking "do not warn me again" and then pressing Cancel abandoned
+  the save and suppressed the warning anyway, so the next save to that format
+  lost content in silence - the opposite of what the box is for. A link typed as
+  a drive path was rewritten with https:// in front of it. The recent-colours
+  row was one static list behind three pickers, so a highlight appeared among
+  the text colours and two of the three never refreshed. Copy to Clipboard in
+  the Font Report ignored the sort the user had just applied, and the status it
+  printed replaced the font folder path they had opened the window to read. The
+  aspect lock jammed the picture dialog shut on a picture whose height arrived
+  as zero. Preferences clamped a number out of range and closed in the same
+  breath, so typing 5 seconds saved 15 with nothing said; it says so now, in the
+  status bar, because refusing instead broke a test that asserts the clamp is
+  accepted.
+
+  Two tests that asserted nothing, and two that asserted arithmetic. A test
+  called StopLeavesNoTimerBehind read no state at all, so a Stop that left a
+  timer running - the bug the name describes - would have passed it. One called
+  TheTableCommandsDoNothingOutsideATable ran nine commands and checked only that
+  none threw. Two called "clamped" asserted that two constants were in a
+  sensible range and called no clamping; the clamp they were named for guards a
+  hand-edited settings.json, which never passes through the dialog where it WAS
+  tested. And a test method name contained a zero-width space, so searching for
+  the name the runner printed found nothing.
+
+  One concept, one place, at the third attempt. There were three tables of paper
+  sizes: the v1.11 consolidation that created PageFacts stopped one copy short,
+  and PageFacts' own remark recorded that the duplication had already caused a
+  bug once. It caused a second one - the printing copy was missing Tabloid, so a
+  Tabloid document printed at Letter - and that was fixed in this version's
+  first pass by completing the copy. The copies are gone now.
+
+  The startup path, measured and inconclusive. The embedded style sheet was read
+  and parsed on every launch by a field initializer and the result thrown away
+  four lines later, and the first log line - written before the first frame -
+  triggered a directory enumeration, a timestamp per file, possible deletes and
+  a blocking append. Both are off that path now. Warm startup went from 771 ms
+  to 747 ms median, with the spread widening from 761-786 to 676-822: the work
+  removed is real, and smaller than the run-to-run variation on this machine, so
+  the number is reported rather than claimed as an improvement.
+
+  23 findings are still open, enumerated in the report's second Fix Log: the
+  same two Criticals held back before, 7 Medium, 10 Low and 4 Info.
+  Eight more are deferred with reasons written down, among them the Markdown
+  sidecar ordering - which needs a post-commit step on IFormatHandler, and the
+  handlers are singletons, so carrying state between the two calls would trade a
+  documented window for a race - and the window placement check, which needs a
+  second monitor to verify and sits on the startup path.
+
+  The suite is 1,125 passing (558 Core + 567 App), up from 1,075. Fifty tests
+  added, none removed, none weakened, and five existing ones strengthened.
+
+  build.ps1 was run end to end against the packaging changes, and the zips were
+  opened and inspected rather than taken on trust: all six shipped documents
+  are CRLF with no bare LF, both archives are entirely forward-slashed (22 of
+  22 and 226 of 226), FILES.txt is at the root of the source zip and not in the
+  repository, and neither archive carries audit/, redteam/ or the blueprint.
+  Warm startup 771 ms median over runs 2-5 of 761, 769, 773 and 786 - which is
+  the average of the two middle values, where the old formula would have
+  printed 773. Idle working set 165.5 MB, reported and not gated. The .exe is
+  170.3 MB, the portable zip 69.3 MB and the source zip 0.8 MB.
+
+
+Third pass over the same report - 2026-11-27
+--------------------------------------------
+  The two entries above closed 213 findings and left 23. This pass closed 21 of
+  them, and the count changed shape rather than only shrinking: every one of
+  IA-001 to IA-237 now has a Fix Log row with a named outcome - fixed, verified,
+  not a defect, or deferred with a reason. Eleven of those outcomes are not
+  "closed": the two Criticals held back since the first pass, and nine rows
+  whose remainder is named in the row itself.
+
+  v1.12 still has not shipped, so this is still the same version. One version,
+  one release.
+
+What
+  The twenty-one findings that were left, and two things the report had not
+  found.
+
+  IA-189, which the report called Medium on the strength of the round trip
+  closing, and which turned out to be the largest single defect of the three
+  passes. CharStyle.Bold and CharStyle.Italic were bool, and the whole IR rests
+  on a run carrying only what differs from its paragraph style - so a plain
+  false had to mean both "inherits a style that is not bold" and "deliberately
+  not bold inside a style that is". They are bool? now, null meaning inherit,
+  which is what Family and SizePt have always meant.
+
+  The live half of that was on the read path, and nothing in three passes had
+  looked there. The Markdown reader gives a heading's run no weight of its own;
+  the ODT reader subtracts the paragraph style's weight deliberately, with a
+  comment saying so. Both therefore wrote false, the bridge applied it as an
+  explicit FontWeights.Normal, and a heading opened in the editor with its text
+  not bold inside a paragraph that was. Measured before the fix, on a file
+  containing "# Chapter One": paragraph=Bold, run=Normal. There is a test that
+  quotes those words.
+
+  Three places in this program had already written the cost of the missing
+  third value into a comment rather than fixing it: StyleTable's "the IR has no
+  third value to say otherwise", StyleResolver's "otherwise every run in a
+  heading would carry the heading's size and bold as its own" - which it did
+  for size and did not for weight - and FlowWalker's remarks about reading
+  effective values. All three are gone.
+
+  IA-192, the bridge's own depth ceiling. Limits.CheckDepth guards every
+  document that becomes IR by being read from a file, and the comment where it
+  is called says the bridge inherits that guarantee. It does, in one direction.
+  FlowWalker runs the other way, over a FlowDocument that no reader built - WPF's
+  own RTF converter hands one straight to RtfFormat.Load - and all four of its
+  recursions were uncapped. FlowBuilder is capped too, for IR that arrives
+  without being read. Both share Limits.MaxBlockDepth with the readers, because
+  a document one of them accepts must not be able to kill another.
+
+  The test for it is the one the report listed under "not verified" because it
+  needed a FlowDocument built without the builder. Writing it turned up why the
+  cap has to be low: WPF cannot hold a tree 20,000 levels deep at all. Adding
+  one to a FlowDocument dies inside BroadcastEventHelper.IsParentLoaded, 8,718
+  frames, before the walker is reached.
+
+  DocumentTooDeepException was not one of the refusal types. The second pass
+  introduced ContentRefusedException as the base for the Section 7.5 refusals
+  and moved fourteen catch filters onto it; this one was left deriving from
+  Exception, so DocumentIo needed a second catch arm beside the one that
+  handles every other refusal, and a test catching the base around the bridge
+  did not catch it.
+
+  Things the user can see. "Don't warn me again" now survives a restart in a
+  test rather than only in the code. A forwarded path over 1,024 characters is
+  logged and counted and the window says so - the cap is right, but the line
+  was discarded with no else and no log while the sending copy had already
+  reported success and exited, so double-clicking a file in a deeply nested
+  folder did nothing at all, in either process. Dragging an inactive tab works:
+  the drag captured the mouse on the header after raising Chosen, which rebuilds
+  the strip and takes every header out of the visual tree, so the capture was
+  taken on a detached element and WPF dropped it. Two dialogs that grow with
+  their contents now cap their height against the work area instead of a
+  constant, which on a 1366x768 laptop at 150% could put the button row off the
+  bottom of the screen - on the two dialogs where the buttons matter most. A
+  heading inside a table cell keeps its style name on RTF open. The megabyte
+  figure in Preferences rounds up, so a hand-edited limit is no longer shown a
+  megabyte smaller and then saved at the number shown. Four dialog methods
+  called Show that did not show the window are called Describe, the name five
+  sibling dialogs already used - MainWindow really did call dialog.Show(page)
+  and then dialog.ShowDialog() one line later.
+
+  Correctness that is not visible until it is. The Windows font list is
+  published through Volatile, because plain double-checked locking lets an
+  ARM64 reader see the reference before the set is finished. A cancelled font
+  pass logs at Debug instead of writing "the font index could not be loaded" as
+  an error, which is the one line a user hunting a real fault would stop at.
+  The startup figure quoted in Help, About is computed in UTC, so an NTP
+  correction or a DST boundary in the first second cannot make it negative. The
+  format registry hands out a handler per call instead of one shared instance
+  whose Styles property two concurrent operations wrote and read with no
+  synchronisation. WPF's RTF converter has four more exception types caught,
+  because the {\rtf sniff guards the wrong-format case and does nothing for the
+  malformed-RTF case, which is the one Section 7.5 is about.
+
+  The test suite's own findings, finished. Three more tests that asserted
+  nothing now read state. Two tests that mutated process-wide state put it
+  back, with two further tests asserting that they did. The Arial test is gated
+  on this machine's Arial, which is what CLAUDE.md's rule about never asserting
+  a fact about the test machine is for. Twenty-eight dialog windows are closed
+  after each test instead of accumulating in Application.Current.Windows for
+  the rest of the run - and with the close removed, 27 of the 28 fail, so the
+  leak was real. The suite constructs a crafted font binary at last, which was
+  the one item of IA-237's three still missing: five tests over forged sfnt and
+  collection headers, each asserting the exact exception and message rather
+  than ThrowsAny.
+
+Why
+  Because the report's own standard is evidence over assertion, and applying it
+  to rows the report had already marked done is what found IA-002 in the second
+  pass and IA-189 in this one. Both were recorded as understood. Neither was.
+
+  And because a finding with no row is a finding nobody decided about. Closing
+  the last twenty-one means the question is no longer "what is left in the
+  report" but "what do these eleven rows still say", which is a question with a
+  written answer.
+
+How
+  Nullable bold and italic: CharStyle.Bold and .Italic are bool?, with one
+  shared rule, CharStyle.Differs(effective, fromStyle), because four producers
+  needed it and each had its own idea - the DOCX resolver applied the rule to
+  size and not to weight, the ODT table used "&& !sheetStyle.Bold", and the
+  walker compared against a constant. Consumers: the DOCX and ODT writers write
+  nothing for null and write a false out explicitly rather than omitting it;
+  the Markdown writer emits a marker only for true, since a heading's own # is
+  how Markdown says inherited; IrFeatures counts a false as direct formatting,
+  because it is bold turned off; IrNormalizer.Describe prints not-bold, so the
+  three values are distinguishable in the one place a failing round trip is
+  read. Old .spd files are unaffected - a missing property reads as null, which
+  is the better of the two readings of the false they used to omit.
+
+  Two existing tests changed their assertions and neither was weakened.
+  ARunThatIsDeliberatelyNotBoldInsideABoldStyleStaysNotBold reads through the
+  new BoldOver helper, because its first run's bold now comes back as inherited,
+  which is the rule working; what the test is about is that the two runs still
+  render differently. TextThatLooksLikeMarkupComesBackAsItself asserts
+  NotEqual(true) rather than False, and either answer means escaping did not
+  become emphasis.
+
+  Depth: a depth parameter through all four FlowWalker recursions and both
+  FlowBuilder ones, refusing past Limits.MaxBlockDepth with
+  DocumentTooDeepException - which now derives from ContentRefusedException,
+  with DocumentIo's more specific arm moved ahead of the base.
+
+  Oversize read paths: the four tests the report asked for, with the part built
+  as a megabyte of noise followed by zeros. That is deliberate. All zeros
+  compress about 1000:1 and CheckZip would refuse the archive as a bomb before
+  the reader saw the part, so the test would pass while proving nothing about
+  the cap it names. The archives stay about a megabyte and the four tests run
+  in under a second between them.
+
+  Type 1 and the glyph list: nine small things, each closed or pinned with the
+  reason. The italic angle is written with AddReal, because it rounded to a
+  whole degree while SfntTables writes the same angle into post as 16.16 - so a
+  font at -9.5 degrees reported -10 in one table and -9.5 in the other, in one
+  file this program wrote. TryHex uses AllowHexSpecifier alone, since HexNumber
+  also allows surrounding whitespace. The PFA eexec split anchors on a token
+  boundary, so a font whose /Notice merely mentions the word no longer splits
+  in the wrong place, with a fallback to a plain match so nothing that used to
+  read is refused. lenIV < 0 is documented as the FontForge convention it is
+  and not a defensive guard, because a reader who took it for one might clamp
+  it to zero and decrypt an unencrypted charstring into rubbish.
+
+  IA-233 is recorded as not a defect, with the rule written into Bind's
+  remarks. The four handlers that catch locally are not a disagreement with
+  Section 9: the line is where the work leaves the program. Open, save, print,
+  export, insert-image, the recovery writes and the user dictionary all depend
+  on a file, a printer or a disk and fail for reasons the user caused and can
+  fix, so each reports and carries on. Everything else bound there is in-memory
+  editing, where an exception means a bug and swallowing it would turn a crash
+  with a stack trace into a menu item that quietly does nothing.
+
+  The suite is 1,166 passing (583 Core + 583 App), up from 1,125. Forty-one
+  tests added, none removed, none weakened. 571 Core without the font
+  fixtures, measured by moving the folder aside and re-running with --no-build,
+  so the documented pair is (583, 571) and the twelve fixture-dependent
+  theories are still twelve.
+
+  build.ps1 was run end to end. Warm startup 729 ms median over runs 2-5 of
+  764, 733, 725 and 715 - against 747 ms before, with the spread narrowing from
+  676-822 to 715-764.
+
+  And then twice more, because the documentation edits and then a one-line
+  change to a file nowhere near the startup path each meant the zips had to be
+  rebuilt: 737 ms and 748 ms median. Three measurements of a binary that does
+  the same thing at startup every time, spread across 19 ms.
+
+  That is the honest answer to whether the 18 ms against the 747 ms before is
+  real: it is not a measurement of anything. The run-to-run variation on this
+  machine is as large as the difference. The work removed is real - a
+  File.Exists and, on first run, a resource read and a file write are off the
+  startup path - and it is below what can be resolved here. All four figures
+  are well inside the 1.0 s budget, which is the only claim the build gate
+  makes, and that is the claim being recorded.
+
+  Keeping all three numbers rather than the best one is the point. A single
+  729 ms quoted against 747 ms would have read as an improvement this project
+  cannot show it earned.
+
+  The spreads: 715-764, 719-741 and 734-768, against 676-822 before. Narrower
+  in all three runs, which is the more interesting half and is what taking a
+  file operation off the path looks like. Idle working set 163.4 MB, reported
+  and not gated. The .exe is 170.4 MB, the portable zip 69.4 MB and the source
+  zip 0.85 MB with 228 files.
+
+  Still open, and enumerated in the report so the figure can be checked: the
+  same two Criticals - the font-index lock ordering, which is a review of
+  seventeen call sites rather than an edit, and the Type 1 test restructuring,
+  which guessing at would produce tests that pass without checking anything -
+  and nine rows fixed in part, each naming its own remainder. Three items need
+  a person rather than a test: a 1366x768 screen at 150%, a second monitor, and
+  a FAT32 volume. Those belong to RELEASE_ACCEPTANCE.md.
 --------------------------------------------------------------------------------
 v1.11  -  2026-11-18  -  Outside audit: dead code, duplication, footprint
 --------------------------------------------------------------------------------

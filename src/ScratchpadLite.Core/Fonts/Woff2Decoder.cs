@@ -221,9 +221,55 @@ public static class Woff2Decoder
         GlyfReconstruction? glyf = null;
 
         var glyfEntry = entries.FirstOrDefault(e => e.Tag == GlyfTag);
+        var locaEntry = entries.FirstOrDefault(e => e.Tag == LocaTag);
+
+        // glyf and loca describe each other, so one transformed and the other
+        // not is a font that cannot be consistent. It used to be accepted: a
+        // glyf declaring transformVersion 0 beside a loca declaring something
+        // else fell to the plain branch below, loca was served from the stored
+        // bytes - an arbitrary array with no relation to the glyf just rebuilt
+        // - and the Transformed throw did not fire because loca's own
+        // Transformed was false. The result was a silently corrupt font,
+        // written to the cache and registered (IA-158). Google's reference
+        // decoder rejects it.
+        if (glyfEntry is not null && locaEntry is not null
+            && glyfEntry.Transformed != locaEntry.Transformed)
+        {
+            throw new FontFormatException(
+                "glyf and loca disagree about whether they are transformed, so they cannot "
+                + "describe the same glyphs");
+        }
+
+        // A transformed loca stores nothing of its own: the table is implied by
+        // the reconstructed glyph lengths, and the WOFF2 specification requires
+        // its transformLength to be zero. Its ORIGINAL length is the size of
+        // the table it stands for and is legitimately large - the first version
+        // of this check tested that one and refused every real WOFF2 in the
+        // fixtures, which is what the fixtures are for.
+        if (locaEntry is { Transformed: true, TransformLength: not 0 })
+        {
+            throw new FontFormatException(
+                $"the transformed loca stores {locaEntry.TransformLength} bytes, and the "
+                + "format requires none");
+        }
+
         if (glyfEntry is { Transformed: true })
         {
             glyf = ReconstructGlyf(stored[GlyfTag]);
+
+            // The glyph count the transformed glyf header carries, against the
+            // one maxp carries. They were compared only inside XMin, which
+            // runs only when the hmtx transform omits a side-bearing array -
+            // so a font whose maxp said 100 glyphs and whose glyf header said
+            // 50 was accepted and cached, and DirectWrite then indexed loca
+            // past its 51 entries (IA-158).
+            var declared = ReadNumGlyphs(stored);
+
+            if (declared != glyf.XMin.Length)
+            {
+                throw new FontFormatException(
+                    $"maxp says {declared} glyphs and the transformed glyf says {glyf.XMin.Length}");
+            }
         }
 
         foreach (var entry in entries)
@@ -247,6 +293,18 @@ public static class Woff2Decoder
             else
             {
                 bytes = stored[entry.Tag];
+
+                // A transformed loca with no glyf to rebuild it from reached
+                // the general message below and was reported as using a
+                // transform this decoder does not know - when the real problem
+                // is the missing glyf, which is what sends the user looking in
+                // the right place (IA-096).
+                if (entry.Tag == LocaTag && entry.Transformed)
+                {
+                    throw new FontFormatException(
+                        "this font's loca table is transformed but it has no glyf table, "
+                        + "so there is nothing to rebuild it from");
+                }
 
                 if (entry.Transformed)
                 {
@@ -460,7 +518,19 @@ public static class Woff2Decoder
 
         for (var c = 0; c < numContours; c++)
         {
-            total += nPointsStream.Read255UInt16();
+            var inContour = nPointsStream.Read255UInt16();
+
+            // A contour with no points is not a contour, and it used to become
+            // one that claims 65,536 of them: total stayed 0, so `total - 1`
+            // was -1, and the cast to ushort made the end point 65535. The
+            // glyph then declared vastly more points than the flag stream
+            // carried. Caught here rather than left to whatever reads it.
+            if (inContour == 0)
+            {
+                throw new FontFormatException("a glyph with an empty contour");
+            }
+
+            total += inContour;
 
             if (total > ushort.MaxValue)
             {
@@ -753,6 +823,16 @@ public static class Woff2Decoder
 
         var numberOfHMetrics = ReadNumberOfHMetrics(stored);
         var numGlyphs = ReadNumGlyphs(stored);
+
+        // TrueType requires at least one. Only the upper bound was checked, so
+        // zero passed and produced an hmtx of numGlyphs * 2 bytes with no
+        // advance-width array at all - which a consumer reads as (advance,
+        // lsb) pairs, giving silently wrong metrics for every glyph rather
+        // than a refusal (IA-096).
+        if (numberOfHMetrics == 0)
+        {
+            throw new FontFormatException("hhea says this font has no horizontal metrics");
+        }
 
         if (numberOfHMetrics > numGlyphs)
         {

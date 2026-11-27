@@ -185,7 +185,7 @@ public class ParagraphDialogTests
 
             try
             {
-                dialog.Show(new FormatCommands.ParagraphLook { LeftPt = 72, BeforePt = 12 });
+                dialog.Describe(new FormatCommands.ParagraphLook { LeftPt = 72, BeforePt = 12 });
 
                 Assert.True(dialog.Commit());
 
@@ -209,7 +209,7 @@ public class ParagraphDialogTests
 
             try
             {
-                dialog.Show(new FormatCommands.ParagraphLook());
+                dialog.Describe(new FormatCommands.ParagraphLook());
 
                 Assert.True(dialog.Commit());
 
@@ -276,6 +276,43 @@ public class ParagraphDialogTests
 
                 box.Text = "never";
                 Assert.False(dialog.Commit());
+            }
+            finally
+            {
+                dialog.Close();
+            }
+        });
+    }
+
+    /// <summary>
+    /// Picking a line spacing from the list, rather than typing it.
+    /// </summary>
+    /// <remarks>
+    /// The items were ComboBoxItem objects under IsEditable="True", and an
+    /// editable ComboBox takes its text from the selected item's ToString() -
+    /// which for a ComboBoxItem is "System.Windows.Controls.ComboBoxItem:
+    /// Automatic". So choosing a value with the mouse put a type name in the
+    /// box and OK refused the dialog's own offering (IA-136). The old test set
+    /// box.Text directly and never touched the selection path.
+    /// </remarks>
+    [StaFact]
+    public void TheDialogTakesALineSpacingChosenFromTheList()
+    {
+        AppHost.Run(() =>
+        {
+            var dialog = new ParagraphDialog();
+
+            try
+            {
+                var box = (ComboBox)dialog.FindName("LineSpacingBox")!;
+
+                box.SelectedIndex = 0;                  // Automatic
+                Assert.True(dialog.Commit());
+                Assert.True(double.IsNaN(dialog.Result.LineSpacing!.Value));
+
+                box.SelectedIndex = 3;                  // 1.5
+                Assert.True(dialog.Commit());
+                Assert.Equal(1.5, dialog.Result.LineSpacing!.Value, 2);
             }
             finally
             {
@@ -399,7 +436,7 @@ public class SpecialCharacterTests
             try
             {
                 dialog.CharacterChosen += (_, character) => inserted.Add(character);
-                dialog.Show("Segoe UI", ["©"]);
+                dialog.Describe("Segoe UI", ["©"]);
 
                 dialog.Pick("½");
                 dialog.InsertSelected();
@@ -430,7 +467,7 @@ public class SpecialCharacterTests
             try
             {
                 dialog.CharacterChosen += (_, _) => inserted++;
-                dialog.Show("Segoe UI", []);
+                dialog.Describe("Segoe UI", []);
 
                 dialog.InsertSelected();
 
@@ -602,6 +639,54 @@ public class FormattingMarksTests
         });
 
         Assert.Equal(0, after);
+    }
+
+    /// <summary>
+    /// An idle window with the marks on does not keep laying itself out
+    /// (audit IA-007).
+    /// </summary>
+    /// <remarks>
+    /// Refresh was wired to LayoutUpdated and invalidated unconditionally;
+    /// InvalidateVisual schedules another arrange pass, which raises
+    /// LayoutUpdated again. The loop never settled. Measured before the fix at
+    /// 1,133,424 passes in 1.5 seconds of an idle window against 1 with the
+    /// marks off - one core pinned for as long as the feature was on, with
+    /// nothing on screen to explain it. The threshold below is deliberately
+    /// generous: what is being asserted is "settles", not an exact count.
+    /// </remarks>
+    [StaFact]
+    public void TheMarksSettleInsteadOfRelayingOutForever()
+    {
+        var (idle, afterTyping) = InEditorView(["one", "two", "three"], view =>
+        {
+            view.ShowFormattingMarks = true;
+            view.UpdateLayout();
+            AppHost.Settle();
+
+            // Every Refresh from here on is one LayoutUpdated would have
+            // caused. Nothing touches the document, scrolls it, or resizes
+            // anything, so nothing the marks are drawn from has moved.
+            var before = view.MarksOverlay.RepaintRequests;
+
+            for (var i = 0; i < 200; i++)
+            {
+                view.MarksOverlay.Refresh();
+            }
+
+            var quiet = view.MarksOverlay.RepaintRequests - before;
+
+            // The marks still have to follow the text, or the fix has simply
+            // turned the feature off.
+            view.Editor.Document.Blocks.Add(new Paragraph(new Run("four")));
+            view.UpdateLayout();
+            AppHost.Settle();
+            view.MarksOverlay.Refresh();
+
+            return (quiet, view.MarksOverlay.RepaintRequests - before - quiet);
+        });
+
+        Assert.Equal(0, idle);
+        Assert.True(afterTyping > 0, "the marks stopped following the text");
     }
 
     [StaFact]

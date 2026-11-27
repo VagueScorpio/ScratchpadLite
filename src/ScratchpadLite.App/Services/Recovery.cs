@@ -46,6 +46,18 @@ internal sealed class Recovery
     private FileStream? _lock;
     private DispatcherTimer? _timer;
 
+    /// <summary>
+    /// The interval the timer is actually running at, or null when it is not
+    /// running.
+    /// </summary>
+    /// <remarks>
+    /// Exposed for the test that used to assert two constants were in a sensible
+    /// range and call no clamping at all (IA-200). The clamp here is the one
+    /// that protects a hand-edited settings.json, which never goes through the
+    /// Preferences dialog.
+    /// </remarks>
+    internal TimeSpan? Interval => _timer?.Interval;
+
     /// <param name="root">The recovery folder, normally <c>data/recovery</c>.</param>
     /// <param name="sessionId">
     /// Names this run's subfolder. A GUID in the application; a fixed string in
@@ -125,19 +137,31 @@ internal sealed class Recovery
             Interval = TimeSpan.FromSeconds(Math.Clamp(intervalSeconds, MinIntervalSeconds, MaxIntervalSeconds)),
         };
 
-        _timer.Tick += (_, _) => DueForWrite?.Invoke(this, EventArgs.Empty);
+        // A method, not a lambda, so Stop can take it off again (IA-115).
+        // AutoSave - the near-identical class beside this one - already did
+        // it this way; here the subscription could not be undone, and the
+        // only reason that was harmless is that Stop discards the timer.
+        _timer.Tick += OnTick;
         _timer.Start();
     }
 
     /// <summary>The range the Preferences spinner offers (Section 6.13.1).</summary>
-    internal const int MinIntervalSeconds = 15;
+    internal const int MinIntervalSeconds = Settings.MinIntervalSeconds;
 
-    internal const int MaxIntervalSeconds = 30 * 60;
+    // See AutoSave: the range lives on Settings (IA-072).
+    internal const int MaxIntervalSeconds = Settings.MaxIntervalSeconds;
+
+    private void OnTick(object? sender, EventArgs e) =>
+        DueForWrite?.Invoke(this, EventArgs.Empty);
 
     internal void Stop()
     {
-        _timer?.Stop();
-        _timer = null;
+        if (_timer is not null)
+        {
+            _timer.Tick -= OnTick;
+            _timer.Stop();
+            _timer = null;
+        }
     }
 
     /// <summary>
@@ -148,7 +172,21 @@ internal sealed class Recovery
     /// - and this takes the IR from there. Serializing and writing a 300-page
     /// document is not something to do between two keystrokes.
     /// </remarks>
-    internal Task WriteAsync(DocumentSession session, SpDocument ir)
+    /// <returns>
+    /// True when the file was written. False when it was not, so the caller can
+    /// leave the document marked as needing another copy.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// Serialised per session, and the timestamp is set on success rather than
+    /// on intention. Two ticks could have two writes in flight for the same
+    /// <c>{id}.json</c>: the temporary names are unique, but both then replaced
+    /// the same destination, so one could fail or the OLDER snapshot could win
+    /// and become the recovery copy. With a floor interval of fifteen seconds
+    /// and a long document, that is not a corner case (IA-191).
+    /// </para>
+    /// </remarks>
+    internal async Task<bool> WriteAsync(DocumentSession session, SpDocument ir)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(ir);
@@ -156,10 +194,41 @@ internal sealed class Recovery
         var record = RecordFor(session, ir);
         var path = FileFor(session);
 
-        session.LastRecoveryWriteUtc = DateTime.UtcNow;
+        // The walk already happened on the UI thread, so the record is a
+        // snapshot: chaining onto the previous write for this session cannot
+        // make it stale, only later.
+        var gate = _writeGates.GetValue(session, _ => new SemaphoreSlim(1, 1));
 
-        return Task.Run(() => WriteFile(path, record));
+        await gate.WaitAsync().ConfigureAwait(false);
+
+        try
+        {
+            var written = await Task.Run(() => WriteFile(path, record)).ConfigureAwait(false);
+
+            if (written)
+            {
+                session.LastRecoveryWriteUtc = DateTime.UtcNow;
+            }
+
+            return written;
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
+
+    /// <summary>
+    /// One write-at-a-time gate per session, so two ticks cannot replace the
+    /// same recovery file at once. See <see cref="WriteAsync"/> (IA-191).
+    /// </summary>
+    /// <remarks>
+    /// A ConditionalWeakTable rather than a dictionary, so a closed tab's gate
+    /// goes with the session instead of being another thing to remember to
+    /// remove.
+    /// </remarks>
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<DocumentSession, SemaphoreSlim>
+        _writeGates = new();
 
     /// <summary>
     /// Writes one document's recovery file now, on the calling thread.
@@ -190,7 +259,8 @@ internal sealed class Recovery
             DateTime.UtcNow,
             ir);
 
-    private static void WriteFile(string path, Saved record)
+    /// <returns>True when the file was written.</returns>
+    private static bool WriteFile(string path, Saved record)
     {
         try
         {
@@ -198,14 +268,28 @@ internal sealed class Recovery
                 path,
                 stream => JsonSerializer.Serialize(stream, record, RecoveryJson.Default.Saved),
                 keepBak: false);
+
+            return true;
         }
-        catch (Exception ex) when (ex is FileOps.SaveException or IOException or UnauthorizedAccessException
-                                      or JsonException or ArgumentException or NotSupportedException)
+        // Two types, not six. FileOps.AtomicWrite turns everything it catches
+        // into a SaveException, so JsonException, IOException,
+        // UnauthorizedAccessException and NotSupportedException could never
+        // arrive here - four clauses that read as live cover (IA-111).
+        // ArgumentException can: AtomicWrite throws it from its own path guard,
+        // before its try.
+        catch (Exception ex) when (ex is FileOps.SaveException or ArgumentException)
         {
             // A recovery write that fails is worth a line in the log and
             // nothing else. It is a safety net, and a safety net that
             // interrupts the user to say it is not there has made things worse.
+            //
+            // The CALLER is told, though, so the document stays marked as
+            // needing another copy: a transient disk hiccup used to disarm the
+            // safety net for that tab until the user happened to type in it
+            // again, with this log line the only trace (IA-191).
             Log.Warn($"a recovery file could not be written ({ex.Message})");
+
+            return false;
         }
     }
 

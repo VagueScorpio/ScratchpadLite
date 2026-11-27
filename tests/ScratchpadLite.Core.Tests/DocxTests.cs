@@ -436,9 +436,15 @@ public class DocxTests(ITestOutputHelper output)
         });
 
         var paragraph = Assert.IsType<Paragraph>(RoundTrip(document).Blocks[0]);
+        var heading = StyleSheet.Default["Heading 1"];
 
-        Assert.True(((TextRun)paragraph.Inlines[0]).Style.Bold);
-        Assert.False(((TextRun)paragraph.Inlines[1]).Style.Bold);
+        // Read through BoldOver, because since IA-189 the IR is three-valued
+        // too: the first run's bold matches the heading style and so comes
+        // back as null - inherited - rather than as a claim of its own. What
+        // this test is about is that the two runs still render differently,
+        // which is what the effective value says.
+        Assert.True(((TextRun)paragraph.Inlines[0]).Style.BoldOver(heading.Bold));
+        Assert.False(((TextRun)paragraph.Inlines[1]).Style.BoldOver(heading.Bold));
     }
 
     [Fact]
@@ -502,8 +508,20 @@ public class DocxTests(ITestOutputHelper output)
     {
         using var notADocx = new MemoryStream("this is not a zip at all"u8.ToArray());
 
-        Assert.ThrowsAny<Exception>(
+        var refusal = Assert.ThrowsAny<Exception>(
             () => Format.Read(notADocx, "broken.docx", CancellationToken.None));
+
+        // ThrowsAny<Exception> on its own is not a test of this (audit IA-052):
+        // a NullReferenceException is an exception too, and the name of this
+        // test promises a refusal rather than a crash. So the type has to be
+        // one the app can explain to the person holding the file - the set
+        // DocumentIo.Explain actually handles.
+        Assert.True(
+            refusal is InvalidDataException
+                or FileFormatException
+                or ScratchpadLite.Core.Formats.ContentRefusedException,
+            $"refused with {refusal.GetType().Name}, which the open path does not explain: "
+            + refusal.Message);
     }
 
     private MemoryStream Written(SpDocument document)

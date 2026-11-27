@@ -42,8 +42,12 @@ internal static class OdtReader
         CheckMimeType(zip);
 
         var warnings = new List<string>();
-        var resolver = StyleTable.From(zip, styles);
-        var content = Load(zip, "content.xml")
+
+        // One cache for the whole read: styles.xml used to be inflated and
+        // parsed three times and content.xml twice (IA-106).
+        var parts = new OdtParts(zip);
+        var resolver = StyleTable.From(parts, styles);
+        var content = parts.Get("content.xml")
                       ?? throw new InvalidDataException("this .odt has no content.xml");
 
         var body = content.Root?
@@ -56,7 +60,7 @@ internal static class OdtReader
         }
 
         var context = new Context(zip, resolver, styles, warnings, ct);
-        var blocks = ReadBlocks(body, context, listLevel: -1);
+        var blocks = ReadBlocks(body, context, listLevel: -1, depth: 0);
 
         if (blocks.Count == 0)
         {
@@ -67,10 +71,10 @@ internal static class OdtReader
         PageFacts.CollectFonts(blocks, fonts);
 
         return new ReadResult(
-            new SpDocument(blocks, ReadMeta(zip), ReadPage(zip), fonts),
+            new SpDocument(blocks, ReadMeta(parts), ReadPage(parts, warnings), fonts),
             warnings)
         {
-            EmbeddedFonts = ReadEmbeddedFonts(zip, content, warnings),
+            EmbeddedFonts = ReadEmbeddedFonts(parts, content, warnings),
         };
     }
 
@@ -86,11 +90,11 @@ internal static class OdtReader
     /// before anything is opened (Section 7.5).
     /// </remarks>
     private static IReadOnlyList<EmbeddedFont> ReadEmbeddedFonts(
-        ZipArchive zip, XDocument content, List<string> warnings)
+        OdtParts parts, XDocument content, List<string> warnings)
     {
         var declarations = new List<XElement>();
 
-        foreach (var document in new[] { content, Load(zip, "styles.xml") })
+        foreach (var document in new[] { content, parts.Get("styles.xml") })
         {
             if (document?.Root?.Element(OdtXml.Office + "font-face-decls") is { } decls)
             {
@@ -130,7 +134,7 @@ internal static class OdtReader
                 continue;
             }
 
-            if (ReadFontFile(zip, href!, family!, FaceOf(face), warnings) is { } font)
+            if (ReadFontFile(parts.Zip, href!, family!, FaceOf(face), warnings) is { } font)
             {
                 found.Add(font);
             }
@@ -145,7 +149,12 @@ internal static class OdtReader
         var slant = face.Attribute(OdtXml.Svg + "font-style")?.Value ?? "";
 
         var bold = weight.Contains("bold", StringComparison.OrdinalIgnoreCase)
-                   || (int.TryParse(weight, out var numeric) && numeric >= 600);
+                   || (int.TryParse(
+                           weight,
+                           System.Globalization.NumberStyles.Integer,
+                           System.Globalization.CultureInfo.InvariantCulture,
+                           out var numeric)
+                       && numeric >= 600);
 
         var italic = slant.Contains("italic", StringComparison.OrdinalIgnoreCase)
                      || slant.Contains("oblique", StringComparison.OrdinalIgnoreCase);
@@ -194,7 +203,7 @@ internal static class OdtReader
             };
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException
-                                      or ArgumentException or FileTooLargeException)
+                                      or ArgumentException or ContentRefusedException)
         {
             warnings.Add($"an embedded font for {family} could not be read: {ex.Message}");
 
@@ -215,6 +224,42 @@ internal static class OdtReader
         StyleSheet Sheet,
         List<string> Warnings,
         CancellationToken Ct);
+
+    /// <summary>
+    /// Refuses a document whose elements nest deeper than
+    /// <see cref="Limits.MaxBlockDepth"/>.
+    /// </summary>
+    /// <remarks>
+    /// Every structural walk in this reader recurses on XML nesting, and until
+    /// now none of them counted. <see cref="Limits.CheckDepth"/> guards the
+    /// walkers <em>downstream</em> of the reader - the WPF bridge, the .txt
+    /// flattener, the lossy-save check - because it runs where a file becomes
+    /// IR. That is after this reader has already recursed, so it could not
+    /// help here: 20,000 nested <c>text:span</c> elements, a few hundred bytes
+    /// after deflate, overflowed the stack inside
+    /// <see cref="ReadInlines"/>/<see cref="ReadInlineElement"/> before any IR
+    /// existed. A StackOverflowException cannot be caught in .NET, so
+    /// DocumentIo's handler never ran and the process died with every other
+    /// tab's unsaved work.
+    /// <para>
+    /// XDocument.Load itself survives that file: the Xml.Linq loader is
+    /// iterative. It is this walk that was not.
+    /// </para>
+    /// <para>
+    /// The same limit as the IR check, so a document cannot be refused by one
+    /// and accepted by the other. Counted across blocks and inlines together,
+    /// which is conservative and simpler to reason about than two counters.
+    /// </para>
+    /// </remarks>
+    private static void CheckNesting(int depth)
+    {
+        if (depth > Limits.MaxBlockDepth)
+        {
+            throw new DocumentTooDeepException(
+                $"This .odt nests its elements more than {Limits.MaxBlockDepth} deep, "
+                + "which is past what can be opened safely.");
+        }
+    }
 
     /// <summary>
     /// Checks the <c>mimetype</c> entry, which is how an ODT says what it is
@@ -244,26 +289,10 @@ internal static class OdtReader
         }
     }
 
-    private static XDocument? Load(ZipArchive zip, string path)
+    private static List<IrBlock> ReadBlocks(XElement parent, Context context, int listLevel, int depth)
     {
-        var entry = zip.GetEntry(path);
+        CheckNesting(depth);
 
-        if (entry is null)
-        {
-            return null;
-        }
-
-        using var stream = entry.Open();
-
-        // DTD processing prohibited and no resolver: an opened file is
-        // untrusted (Section 7.5).
-        using var reader = XmlReader.Create(stream, Limits.SafeXml());
-
-        return XDocument.Load(reader);
-    }
-
-    private static List<IrBlock> ReadBlocks(XElement parent, Context context, int listLevel)
-    {
         var blocks = new List<IrBlock>();
 
         foreach (var element in parent.Elements())
@@ -280,31 +309,31 @@ internal static class OdtReader
                 // line on every round trip.
                 blocks.Add(IsRule(element, context)
                     ? new HorizontalRule()
-                    : ReadParagraph(element, context, list: null));
+                    : ReadParagraph(element, context, list: null, depth));
             }
             else if (name == OdtXml.Text + "list")
             {
-                blocks.AddRange(ReadList(element, context, listLevel + 1));
+                blocks.AddRange(ReadList(element, context, listLevel + 1, depth + 1));
             }
             else if (name == OdtXml.Table + "table")
             {
-                blocks.Add(ReadTable(element, context));
+                blocks.Add(ReadTable(element, context, depth + 1));
             }
             else if (name == OdtXml.Text + "section" || name == OdtXml.Text + "list-item")
             {
-                blocks.AddRange(ReadBlocks(element, context, listLevel));
+                blocks.AddRange(ReadBlocks(element, context, listLevel, depth + 1));
             }
         }
 
         return blocks;
     }
 
-    private static IrParagraph ReadParagraph(XElement element, Context context, ListInfo? list)
+    private static IrParagraph ReadParagraph(XElement element, Context context, ListInfo? list, int depth)
     {
         var styleName = element.Attribute(OdtXml.Text + "style-name")?.Value;
         var resolved = context.Styles.Resolve(styleName);
         var sheetStyle = context.Sheet[resolved.AppStyleName];
-        var inlines = ReadInlines(element, context, resolved, sheetStyle);
+        var inlines = ReadInlines(element, context, resolved, sheetStyle, depth + 1);
 
         return new IrParagraph
         {
@@ -356,8 +385,10 @@ internal static class OdtReader
                && !element.Elements().Any();
     }
 
-    private static List<IrBlock> ReadList(XElement element, Context context, int level)
+    private static List<IrBlock> ReadList(XElement element, Context context, int level, int depth)
     {
+        CheckNesting(depth);
+
         var blocks = new List<IrBlock>();
         var styleName = element.Attribute(OdtXml.Text + "style-name")?.Value;
         var kind = context.Styles.ListKindFor(styleName);
@@ -387,17 +418,18 @@ internal static class OdtReader
                     blocks.Add(ReadParagraph(
                         inner,
                         context,
-                        first ? info : info with { Start = 1 }));
+                        first ? info : info with { Start = 1 },
+                        depth + 1));
 
                     first = false;
                 }
                 else if (inner.Name == OdtXml.Text + "list")
                 {
-                    blocks.AddRange(ReadList(inner, context, level + 1));
+                    blocks.AddRange(ReadList(inner, context, level + 1, depth + 1));
                 }
                 else
                 {
-                    blocks.AddRange(ReadBlocks(inner, context, level));
+                    blocks.AddRange(ReadBlocks(inner, context, level, depth + 1));
                 }
             }
         }
@@ -405,11 +437,45 @@ internal static class OdtReader
         return blocks;
     }
 
-    private static IrTable ReadTable(XElement element, Context context)
+    /// <summary>
+    /// This table's own rows, in document order.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately NOT <c>Descendants</c>. Descendants returns rows at every
+    /// depth, so a nested table's rows were read as rows of the outer table AND
+    /// again, correctly, through the cell that holds them. That duplicated the
+    /// content and made the work 2^depth: a measured 736-byte file produced
+    /// 16,777,215 rows and 8,388,608 copies of one paragraph in 91 seconds.
+    /// The DOCX reader has always used the direct-children form; this is the
+    /// same rule. ODF also allows rows inside table-header-rows, which are this
+    /// table's rows too, so those are included - but only one level down, not
+    /// through a nested table.
+    /// </remarks>
+    private static IEnumerable<XElement> DirectRows(XElement table)
     {
+        foreach (var child in table.Elements())
+        {
+            if (child.Name == OdtXml.Table + "table-row")
+            {
+                yield return child;
+            }
+            else if (child.Name == OdtXml.Table + "table-header-rows")
+            {
+                foreach (var row in child.Elements(OdtXml.Table + "table-row"))
+                {
+                    yield return row;
+                }
+            }
+        }
+    }
+
+    private static IrTable ReadTable(XElement element, Context context, int depth)
+    {
+        CheckNesting(depth);
+
         var rows = new List<IReadOnlyList<Cell>>();
 
-        foreach (var row in element.Descendants(OdtXml.Table + "table-row"))
+        foreach (var row in DirectRows(element))
         {
             context.Ct.ThrowIfCancellationRequested();
 
@@ -434,7 +500,7 @@ internal static class OdtReader
                 var cellStyle = cell.Attribute(OdtXml.Table + "style-name")?.Value;
 
                 cells.Add(new Cell(
-                    ReadBlocks(cell, context, listLevel: -1),
+                    ReadBlocks(cell, context, listLevel: -1, depth: depth + 1),
                     colSpan,
                     rowSpan,
                     context.Styles.CellShadingFor(cellStyle)));
@@ -466,9 +532,12 @@ internal static class OdtReader
         Context context,
         StyleTable.Resolved paragraphStyle,
         ParagraphStyle sheetStyle,
+        int depth,
         CharStyle? inherited = null,
         string? link = null)
     {
+        CheckNesting(depth);
+
         var inlines = new List<Model.Inline>();
         var style = inherited ?? paragraphStyle.Character(sheetStyle, context.Sheet);
 
@@ -485,7 +554,8 @@ internal static class OdtReader
                     break;
 
                 case XElement element:
-                    ReadInlineElement(element, context, paragraphStyle, sheetStyle, style, link, inlines);
+                    ReadInlineElement(
+                        element, context, paragraphStyle, sheetStyle, style, link, inlines, depth + 1);
                     break;
             }
         }
@@ -500,8 +570,11 @@ internal static class OdtReader
         ParagraphStyle sheetStyle,
         CharStyle style,
         string? link,
-        List<Model.Inline> inlines)
+        List<Model.Inline> inlines,
+        int depth)
     {
+        CheckNesting(depth);
+
         var name = element.Name;
 
         if (name == OdtXml.Text + "span")
@@ -510,14 +583,14 @@ internal static class OdtReader
             var applied = spanStyle.ApplyTo(style, sheetStyle, context.Sheet);
 
             inlines.AddRange(ReadInlines(
-                element, context, paragraphStyle, sheetStyle, applied with { Link = link }, link));
+                element, context, paragraphStyle, sheetStyle, depth + 1, applied with { Link = link }, link));
         }
         else if (name == OdtXml.Text + "a")
         {
             var target = element.Attribute(OdtXml.Xlink + "href")?.Value;
 
             inlines.AddRange(ReadInlines(
-                element, context, paragraphStyle, sheetStyle, style with { Link = target }, target));
+                element, context, paragraphStyle, sheetStyle, depth + 1, style with { Link = target }, target));
         }
         else if (name == OdtXml.Text + "s")
         {
@@ -550,7 +623,8 @@ internal static class OdtReader
         {
             // Something unknown that still holds text - a bookmark, a field,
             // a change-tracking marker. Its text is kept; the wrapper is not.
-            inlines.AddRange(ReadInlines(element, context, paragraphStyle, sheetStyle, style, link));
+            inlines.AddRange(ReadInlines(
+                element, context, paragraphStyle, sheetStyle, depth + 1, style, link));
         }
     }
 
@@ -583,12 +657,13 @@ internal static class OdtReader
         try
         {
             using var stream = entry.Open();
-            using var buffer = new MemoryStream();
 
-            stream.CopyTo(buffer);
-            bytes = buffer.ToArray();
+            // Bounded on the bytes that arrive, not on the length the archive
+            // declares. The embedded-FONT path here has always been capped;
+            // the image path had no limit of any kind.
+            bytes = Limits.ReadAtMost(stream, Limits.MaxImageBytes, "an image inside this document");
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ContentRefusedException)
         {
             Log.Warn($"an image inside an .odt could not be read: {ex.Message}");
             Warn(context, "Some images inside the file could not be read.");
@@ -596,18 +671,28 @@ internal static class OdtReader
             return null;
         }
 
+        // The bytes decide the type, not the href. See ImageBytes: the name
+        // inside the package is the attacker's, and an unknown extension used
+        // to default to image/png (IA-108).
+        if (ImageBytes.MimeOf(bytes) is not { } mime)
+        {
+            Warn(context, "Something in this file that claimed to be a picture was not one.");
+
+            return null;
+        }
+
         return new ImageRun(
             bytes,
-            Markdown.MarkdownReader.MimeFor(href),
+            mime,
             OdtXml.ToPoints(frame.Attribute(OdtXml.Svg + "width")?.Value) ?? 0,
             OdtXml.ToPoints(frame.Attribute(OdtXml.Svg + "height")?.Value) ?? 0,
             frame.Element(OdtXml.Svg + "desc")?.Value ?? "");
     }
 
-    private static Dictionary<string, string> ReadMeta(ZipArchive zip)
+    private static Dictionary<string, string> ReadMeta(OdtParts parts)
     {
         var meta = new Dictionary<string, string>();
-        var document = Load(zip, "meta.xml");
+        var document = parts.Get("meta.xml");
         var element = document?.Root?.Element(OdtXml.Office + "meta");
 
         if (element is null)
@@ -636,9 +721,9 @@ internal static class OdtReader
         return meta;
     }
 
-    private static PageSetup ReadPage(ZipArchive zip)
+    private static PageSetup ReadPage(OdtParts parts, List<string> warnings)
     {
-        var document = Load(zip, "styles.xml");
+        var document = parts.Get("styles.xml");
 
         var layout = document?.Root?
             .Elements(OdtXml.Office + "automatic-styles")
@@ -657,8 +742,17 @@ internal static class OdtReader
         var landscape = layout.Attribute(OdtXml.Style + "print-orientation")?.Value
             is { } orientation && orientation.Equals("landscape", StringComparison.OrdinalIgnoreCase);
 
+        var shortSide = Math.Min(width, height);
+        var longSide = Math.Max(width, height);
+        var paper = PageFacts.PaperFor(shortSide, longSide, out var recognised);
+
+        if (!recognised)
+        {
+            warnings.Add(PageFacts.UnknownPaperWarning(shortSide, longSide));
+        }
+
         return new PageSetup(
-            PageFacts.PaperFor(Math.Min(width, height), Math.Max(width, height)),
+            paper,
             landscape,
             OdtXml.ToPoints(layout.Attribute(OdtXml.Fo + "margin-top")?.Value) ?? 72,
             OdtXml.ToPoints(layout.Attribute(OdtXml.Fo + "margin-bottom")?.Value) ?? 72,
@@ -674,8 +768,22 @@ internal static class OdtReader
         }
     }
 
+    /// <remarks>
+    /// Invariant, like every <c>double</c> parse in these files. It used the
+    /// ambient culture, which for ASCII digits every culture agrees on - the
+    /// one real divergence being a culture whose negative sign is not "-", and
+    /// a negative span or start value is nonsense anyway (IA-104). Consistency
+    /// is the reason, not a defect anybody would hit.
+    /// </remarks>
     private static int? Int(XAttribute? attribute) =>
-        attribute?.Value is { } value && int.TryParse(value, out var parsed) ? parsed : null;
+        attribute?.Value is { } value
+        && int.TryParse(
+            value,
+            System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out var parsed)
+            ? parsed
+            : null;
 
     private static bool Near(double? a, double b) => a is null || Math.Abs(a.Value - b) < 0.01;
 }

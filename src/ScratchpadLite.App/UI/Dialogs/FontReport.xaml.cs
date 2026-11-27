@@ -165,7 +165,13 @@ public partial class FontReport : Window
         text.AppendLine(AppPaths.FontDir);
         text.AppendLine();
 
-        foreach (var row in (IEnumerable<Row>)Rows.ItemsSource)
+        // Rows.Items, which is the VIEW - so the clipboard gets what is on
+        // screen. Iterating ItemsSource gave the original OrderBy(SourcePath)
+        // order however the user had sorted the grid, and a user who sorts by
+        // Status to copy the failures got an unsorted list (IA-085). It also
+        // removes a hard cast that was only safe because Apply() runs in the
+        // constructor.
+        foreach (var row in Rows.Items.OfType<Row>())
         {
             text.Append(row.File).Append('\t')
                 .Append(row.Type).Append('\t')
@@ -178,14 +184,14 @@ public partial class FontReport : Window
         try
         {
             Clipboard.SetText(text.ToString());
-            Hint.Text = "Copied.";
+            StatusLine.Text = "Copied.";
         }
         catch (System.Runtime.InteropServices.ExternalException ex)
         {
             // Another process can hold the clipboard open; nothing to do but
             // say so (Section 9).
             Log.Warn($"the font report could not be copied: {ex.Message}");
-            Hint.Text = "The clipboard is in use by another program. Try again.";
+            StatusLine.Text = "The clipboard is in use by another program. Try again.";
         }
     }
 
@@ -193,15 +199,15 @@ public partial class FontReport : Window
     {
         try
         {
-            Directory.CreateDirectory(AppPaths.FontDir);
-            Process.Start(new ProcessStartInfo(AppPaths.FontDir) { UseShellExecute = true });
+            // One call, not a CreateDirectory next to a getter that also
+            // created it (IA-065).
+            Process.Start(new ProcessStartInfo(AppPaths.EnsureFontDir()) { UseShellExecute = true });
         }
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception)
         {
             Log.Warn($"the font folder could not be opened: {ex.Message}");
-            Hint.Text = "The font folder could not be opened.";
+            StatusLine.Text = "The font folder could not be opened.";
         }
     }
 
-    private void OnClose(object sender, RoutedEventArgs e) => Close();
 }

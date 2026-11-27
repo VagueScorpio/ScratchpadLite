@@ -34,8 +34,10 @@ public partial class EditorView : UserControl
     private const double PageMarginDip = 96;
     private const double FullWidthPaddingDip = 24;
 
-    internal const double MinZoom = 0.5;
-    internal const double MaxZoom = 4.0;
+    // The range lives on Settings, which clamps the stored value on load
+    // against these same two numbers (IA-072).
+    internal const double MinZoom = Settings.MinZoom;
+    internal const double MaxZoom = Settings.MaxZoom;
 
     private readonly DispatcherTimer _wordCountTimer;
     private bool _formatReadoutQueued;
@@ -65,6 +67,11 @@ public partial class EditorView : UserControl
         // and WPF has laid it out again.
         Scroller.ScrollChanged += (_, _) => Marks.Refresh();
         EditorBox.LayoutUpdated += (_, _) => Marks.Refresh();
+
+        // Refresh only repaints when something it can measure has moved, and
+        // text edited inside an existing line moves a pilcrow without changing
+        // the scroll offset or the extent. This is how it hears about those.
+        EditorBox.TextChanged += (_, _) => Marks.NoteContentChanged();
     }
 
     /// <summary>The hosted control. Every command in <see cref="FormatCommands"/> takes it.</summary>
@@ -84,6 +91,16 @@ public partial class EditorView : UserControl
         get => _zoom;
         set
         {
+            // NaN first. Math.Clamp(NaN, ...) returns NaN and
+            // Math.Abs(NaN - _zoom) < 0.001 is false, so the early return
+            // below does not fire and a NaN reached the ScaleTransform - which
+            // WPF accepts in silence, leaving the paper laid out wrongly with
+            // no exception to point at (IA-091).
+            if (!double.IsFinite(value))
+            {
+                return;
+            }
+
             var clamped = Math.Clamp(value, MinZoom, MaxZoom);
             if (Math.Abs(clamped - _zoom) < 0.001)
             {
@@ -184,6 +201,13 @@ public partial class EditorView : UserControl
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(styles);
 
+        // Detach first, so there is exactly one handler however many documents
+        // this editor has held. The pasting handler belongs to the RichTextBox
+        // and not to the document, so it survives a document swap and did not
+        // need re-attaching - but this ran on every load on top of the one
+        // WireView adds when the tab is created, so a tab that had opened fifty
+        // files carried fifty-one handlers and Detach removed one (IA-229).
+        PasteFilter.Detach(EditorBox);
         PasteFilter.Attach(EditorBox);
 
         Zoom = settings.Zoom;
@@ -414,6 +438,16 @@ public partial class EditorView : UserControl
         _wordCountTimer.Start();
     }
 
+    /// <summary>
+    /// Raises <see cref="CountsChanged"/> now, without waiting for the timer.
+    /// </summary>
+    /// <remarks>
+    /// For a tab switch: the status bar was showing the previous document's
+    /// word and character counts and nothing recounted, so they stayed wrong
+    /// until the user typed (IA-222).
+    /// </remarks>
+    internal void RecountNow() => OnWordCountTick(this, EventArgs.Empty);
+
     private void OnWordCountTick(object? sender, EventArgs e)
     {
         _wordCountTimer.Stop();
@@ -538,18 +572,81 @@ public partial class EditorView : UserControl
             return (1, 1);
         }
 
-        var line = 1;
-        foreach (var block in EditorBox.Document.Blocks)
+        var line = 0;
+
+        foreach (var candidate in ParagraphsInOrder(EditorBox.Document.Blocks))
         {
-            if (ReferenceEquals(block, paragraph))
+            line++;
+
+            if (ReferenceEquals(candidate, paragraph))
             {
                 break;
             }
-
-            line++;
         }
 
         var column = new TextRange(paragraph.ContentStart, caret).Text.Length + 1;
-        return (line, column);
+
+        return (Math.Max(1, line), column);
+    }
+
+    /// <summary>
+    /// Every paragraph in the document, in document order, including the ones
+    /// inside list items and table cells.
+    /// </summary>
+    /// <remarks>
+    /// The line number used to be counted by walking <c>Document.Blocks</c>,
+    /// which holds top-level blocks only. A paragraph inside a ListItem or a
+    /// TableCell is never in that collection, so the reference comparison never
+    /// matched, the loop ran to the end, and the status bar showed the total
+    /// number of top-level blocks plus one - a number with no meaning. Every
+    /// paragraph of a list also counted as the single List block that held it.
+    /// <para>
+    /// Lazy, so the caller stops at the caret's paragraph rather than walking
+    /// the whole document. The recursion is bounded by
+    /// <c>Limits.MaxBlockDepth</c>, which the read path now enforces.
+    /// </para>
+    /// </remarks>
+    internal static IEnumerable<Paragraph> ParagraphsInOrder(IEnumerable<Block> blocks)
+    {
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case Paragraph paragraph:
+                    yield return paragraph;
+                    break;
+
+                case List list:
+                    foreach (var item in list.ListItems)
+                    {
+                        foreach (var inside in ParagraphsInOrder(item.Blocks))
+                        {
+                            yield return inside;
+                        }
+                    }
+
+                    break;
+
+                case System.Windows.Documents.Table table:
+                    foreach (var group in table.RowGroups)
+                    {
+                        foreach (var row in group.Rows)
+                        {
+                            foreach (var cell in row.Cells)
+                            {
+                                foreach (var inside in ParagraphsInOrder(cell.Blocks))
+                                {
+                                    yield return inside;
+                                }
+                            }
+                        }
+                    }
+
+                    break;
+
+                default:
+                    break;
+            }
+        }
     }
 }

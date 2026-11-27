@@ -18,6 +18,15 @@ namespace ScratchpadLite.App.Services;
 /// </remarks>
 internal static class RecentFiles
 {
+    /// <summary>How many paths the file on disk holds.</summary>
+    /// <remarks>
+    /// Deliberately above <see cref="Settings.RecentFilesCount"/>, which is how
+    /// many the MENU shows: raising the shown count should not have to go and
+    /// find paths that were already discarded. Before the audit these were
+    /// three separate numbers - a setting of 10 that nothing read, this 20, and
+    /// a literal 10 at the one call site - so a user changing the setting got
+    /// no effect and two code paths disagreed about the answer.
+    /// </remarks>
     private const int Keep = 20;
 
     internal static IReadOnlyList<string> Load(int max)
@@ -63,18 +72,43 @@ internal static class RecentFiles
                 list.RemoveRange(Keep, list.Count - Keep);
             }
 
-            Directory.CreateDirectory(AppPaths.DataDir);
-
-            var json = JsonSerializer.Serialize(list, RecentFilesJson.Default.ListString);
-            var temp = $"{AppPaths.RecentFilesFile}.{Guid.NewGuid():N}.tmp";
-
-            File.WriteAllText(temp, json);
-            File.Move(temp, AppPaths.RecentFilesFile, overwrite: true);
+            Save(list);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or ArgumentException
+                                      or FileOps.SaveException)
         {
             Log.Warn($"the recent files list could not be written: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Writes the list through the same atomic path the documents use.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Remove"/> used to call <c>File.WriteAllText</c> straight at
+    /// the live file - no temp, no rename - so a crash mid-write left a
+    /// truncated or empty list. <see cref="Add"/> did temp-and-rename by hand
+    /// with no flush and no cleanup if the move failed, which stranded a
+    /// <c>recent-files.json.&lt;guid&gt;.tmp</c> in <c>data/</c> for good
+    /// (IA-186). <c>FileOps.AtomicWrite</c> was three files away in the same
+    /// folder and does all of it, which is what <c>SessionFiles.Save</c>
+    /// already uses.
+    /// <para>
+    /// This is a list of names rather than anybody's document, which is why
+    /// the finding is Medium - but there is no reason for the program to have
+    /// two answers to "write a small file safely".
+    /// </para>
+    /// </remarks>
+    private static void Save(List<string> list)
+    {
+        Directory.CreateDirectory(AppPaths.DataDir);
+
+        FileOps.AtomicWrite(
+            AppPaths.RecentFilesFile,
+            stream => JsonSerializer.Serialize(stream, list, RecentFilesJson.Default.ListString),
+            keepBak: false);
     }
 
     internal static void Remove(string path)
@@ -88,10 +122,11 @@ internal static class RecentFiles
                 return;
             }
 
-            var json = JsonSerializer.Serialize(list, RecentFilesJson.Default.ListString);
-            File.WriteAllText(AppPaths.RecentFilesFile, json);
+            Save(list);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or FileOps.SaveException)
         {
             Log.Warn($"the recent files list could not be updated: {ex.Message}");
         }

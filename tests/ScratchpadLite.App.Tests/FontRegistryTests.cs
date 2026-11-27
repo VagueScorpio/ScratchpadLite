@@ -189,24 +189,51 @@ public class FontRegistryTests
         Assert.Contains("Some Designer Font", missing);
     }
 
+    /// <remarks>
+    /// Clears up after itself (IA-196). This left ten <c>Font N</c> entries in
+    /// the registry's process-wide recent list for the rest of the run, which
+    /// is state no later test asked for and none of them could see the source
+    /// of.
+    /// </remarks>
     [Fact]
     public void RecentlyUsedKeepsTheLastEightNewestFirst()
     {
-        foreach (var i in Enumerable.Range(1, 10))
+        FontRegistry.ForgetRecent();
+
+        try
         {
-            FontRegistry.NoteUsed($"Font {i}");
+            foreach (var i in Enumerable.Range(1, 10))
+            {
+                FontRegistry.NoteUsed($"Font {i}");
+            }
+
+            var recent = FontRegistry.Recent();
+
+            Assert.Equal(8, recent.Count);
+            Assert.Equal("Font 10", recent[0]);
+            Assert.DoesNotContain("Font 1", recent);
+
+            // Using one again moves it to the front rather than adding it twice.
+            FontRegistry.NoteUsed("Font 5");
+            Assert.Equal("Font 5", FontRegistry.Recent()[0]);
+            Assert.Single(FontRegistry.Recent(), n => n == "Font 5");
         }
+        finally
+        {
+            FontRegistry.ForgetRecent();
+        }
+    }
 
-        var recent = FontRegistry.Recent();
-
-        Assert.Equal(8, recent.Count);
-        Assert.Equal("Font 10", recent[0]);
-        Assert.DoesNotContain("Font 1", recent);
-
-        // Using one again moves it to the front rather than adding it twice.
-        FontRegistry.NoteUsed("Font 5");
-        Assert.Equal("Font 5", FontRegistry.Recent()[0]);
-        Assert.Single(FontRegistry.Recent(), n => n == "Font 5");
+    /// <summary>
+    /// IA-196's guard for the above: the recent list is shared, so a test that
+    /// fills it has to empty it.
+    /// </summary>
+    [Fact]
+    public void NoTestLeavesItsOwnFontsInTheRecentList()
+    {
+        Assert.DoesNotContain(
+            FontRegistry.Recent(),
+            n => n.StartsWith("Font ", System.StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -335,7 +362,11 @@ public class FontPickerTests(ITestOutputHelper output)
 
         output.WriteLine($"font picker first build: {elapsed:F0} ms (target 300 ms)");
 
-        Assert.True(elapsed < 2000, $"the first build took {elapsed:F0} ms, which is far past the target");
+        // 900 ms, not 2000. The target is 300, and a test named after it which
+        // passes at 1999 ms would go on passing through a six-fold regression
+        // (IA-116). Three times the target leaves room for a cold font cache
+        // on a loaded machine; the measured value is printed above either way.
+        Assert.True(elapsed < 900, $"the first build took {elapsed:F0} ms, which is far past the 300 ms target");
     }
 
     [Fact]

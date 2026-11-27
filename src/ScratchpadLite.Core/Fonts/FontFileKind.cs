@@ -169,8 +169,16 @@ public static class FontTypeDetector
                     return FontFileKind.Woff2;
             }
 
-            // "PK\x03\x04" and the empty-archive and spanned variants.
-            if (header[0] == 'P' && header[1] == 'K' && header[2] <= 8)
+            // "PK\x03\x04" and the empty-archive and spanned variants - all
+            // four bytes, not three. The test was header[2] <= 8 and never
+            // looked at header[3], so it also accepted PK\x01\x02 - a bare
+            // central-directory fragment - and five other words. Such a file
+            // was classified as an archive and then reported as a damaged one
+            // rather than as a file this program does not recognise (IA-097).
+            if (header[0] == 'P' && header[1] == 'K'
+                && ((header[2] == 3 && header[3] == 4)
+                    || (header[2] == 5 && header[3] == 6)
+                    || (header[2] == 7 && header[3] == 8)))
             {
                 return FontFileKind.ZipArchive;
             }

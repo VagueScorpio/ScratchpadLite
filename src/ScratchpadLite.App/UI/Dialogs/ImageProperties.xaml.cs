@@ -53,7 +53,13 @@ public partial class ImageProperties : Window
         HeightPt = heightPt;
         NaturalWidthPt = naturalWidthPt;
         NaturalHeightPt = naturalHeightPt;
-        _ratio = widthPt > 0 ? heightPt / widthPt : 1;
+        // Both sides have to be positive. A caller with a width and a height
+        // of zero - an image not yet laid out, or a failed decode - gave a
+        // ratio of 0, and then with "Keep the picture's shape" ticked, which is
+        // the default, typing a width wrote "0" into the height and the dialog
+        // refused its own value: it could not be accepted at all until the
+        // user noticed they had to untick the lock (IA-078).
+        _ratio = widthPt > 0 && heightPt > 0 ? heightPt / widthPt : 1;
 
         _echo = true;
         WidthBox.Text = Format(widthPt);
@@ -71,6 +77,13 @@ public partial class ImageProperties : Window
 
     private void OnOk(object sender, RoutedEventArgs e)
     {
+        // The red sentence from a previous attempt goes first. It was set to
+        // Visible and never set back, so a complaint the user had already
+        // answered stayed on screen - and in the resizable Preferences window
+        // it stayed while they moved to a tab where it made no sense
+        // (IA-079).
+        Problem.Visibility = Visibility.Collapsed;
+
         if (!TryRead(WidthBox, out var width) || !TryRead(HeightBox, out var height))
         {
             return;

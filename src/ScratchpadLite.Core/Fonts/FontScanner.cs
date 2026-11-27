@@ -27,7 +27,19 @@ public static class FontScanner
         public string RelativePath { get; init; } = Path;
     }
 
-    public static IReadOnlyList<Found> Scan(string fontDir, CancellationToken ct)
+    /// <param name="fontDir">The folder to walk.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <param name="remembered">
+    /// What a previous pass already decided about a file, given its path
+    /// relative to <paramref name="fontDir"/>, its length and its modified
+    /// time: the kind, or null when the file is new or has changed and must be
+    /// opened. Omit it to classify everything, which is what a build-time
+    /// errand with no index wants.
+    /// </param>
+    public static IReadOnlyList<Found> Scan(
+        string fontDir,
+        CancellationToken ct,
+        Func<string, long, DateTime, FontFileKind?>? remembered = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(fontDir);
 
@@ -60,7 +72,19 @@ public static class FontScanner
             }
 
             var relative = Path.GetRelativePath(fontDir, path);
-            var kind = Classify(path);
+
+            // The remark above promises that on a launch where nothing has
+            // changed no font is opened, and the one exception is "a file whose
+            // size or timestamp has changed". Classify was called for every
+            // file before anything knew whether it had changed, so 500 fonts
+            // meant 500 FileStream opens and 500 header reads on every launch
+            // and every watcher-triggered reload - the dominant cost of exactly
+            // the path the cache exists to make free, and worse on a
+            // network-mounted folder (IA-171). The caller hands in what the
+            // index already knows, and the documented design is the
+            // implemented one.
+            var kind = remembered?.Invoke(relative, info.Length, info.LastWriteTimeUtc)
+                       ?? Classify(path);
 
             if (kind == FontFileKind.Ignored)
             {

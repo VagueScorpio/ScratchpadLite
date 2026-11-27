@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Buffers.Binary;
 using System.Text;
 using ScratchpadLite.Core.Fonts;
@@ -35,6 +36,38 @@ public class Type42ExtractorTests
 
         // Both the padded and unpadded conventions have to work, because the
         // format gives a reader no way to tell them apart.
+        var before = FontInspector.Read(original);
+        var after = FontInspector.Read(recovered);
+
+        Assert.Equal(before.Families, after.Families);
+        Assert.Equal(before.GlyphCount, after.GlyphCount);
+    }
+
+    /// <summary>
+    /// The <c>dup n &lt;...&gt; put</c> layout, which Adobe TN #5012 documents
+    /// beside the array-literal form.
+    /// </summary>
+    /// <remarks>
+    /// The scan for the end of the array looked for " def" and stopped at the
+    /// first one. In this layout the array's own "def" comes BEFORE the hex
+    /// strings, so it stopped before reading any of them and the font was
+    /// rejected as having an empty /sfnts array (IA-169) - a legitimate font
+    /// reported as unsupported.
+    /// </remarks>
+    [Theory]
+    [InlineData(2048)]
+    [InlineData(1000)]
+    public void AType42WrittenWithDupAndPutIsRead(int chunkSize)
+    {
+        var source = FontFixtures.AnyWindowsFont();
+        Assert.NotNull(source);
+
+        var original = File.ReadAllBytes(source!);
+        var t42 = BuildType42WithDupPut(original, chunkSize);
+
+        using var input = new MemoryStream(t42);
+        var recovered = Type42Extractor.ToSfnt(input);
+
         var before = FontInspector.Read(original);
         var after = FontInspector.Read(recovered);
 
@@ -93,6 +126,34 @@ public class Type42ExtractorTests
         }
 
         text.Append("] def\n");
+        text.Append("/CharStrings 1 dict dup begin end readonly def\n");
+
+        return Encoding.ASCII.GetBytes(text.ToString());
+    }
+
+    /// <summary>
+    /// The same font in the <c>array def dup n &lt;...&gt; put</c> layout.
+    /// </summary>
+    private static byte[] BuildType42WithDupPut(byte[] sfnt, int chunkSize)
+    {
+        var text = new StringBuilder();
+        var count = (sfnt.Length + chunkSize - 1) / chunkSize;
+
+        text.Append("%!PS-TrueTypeFont-1.0\n");
+        text.Append("/FontName /TestFont def\n");
+        text.Append(CultureInfo.InvariantCulture, $"/sfnts {count} array def\n");
+
+        var index = 0;
+
+        for (var at = 0; at < sfnt.Length; at += chunkSize)
+        {
+            var length = Math.Min(chunkSize, sfnt.Length - at);
+
+            text.Append(CultureInfo.InvariantCulture, $"dup {index++} <")
+                .Append(Convert.ToHexString(sfnt.AsSpan(at, length)))
+                .Append("> put\n");
+        }
+
         text.Append("/CharStrings 1 dict dup begin end readonly def\n");
 
         return Encoding.ASCII.GetBytes(text.ToString());

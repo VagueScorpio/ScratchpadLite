@@ -68,9 +68,20 @@ internal sealed class RtfFormat : IFlowFormatHandler
         {
             range.Load(input, DataFormats.Rtf);
         }
-        catch (ArgumentException ex)
+        catch (Exception ex) when (ex is ArgumentException
+                                   or System.Windows.Markup.XamlParseException
+                                   or InvalidOperationException
+                                   or NotSupportedException
+                                   or OutOfMemoryException)
         {
-            // What WPF's converter throws for data it cannot read at all.
+            // ArgumentException is what the converter throws for data it
+            // cannot read at all, and it was the only one caught (IA-115).
+            // WPF's RTF converter also throws XamlParseException,
+            // InvalidOperationException and OutOfMemoryException on malformed
+            // input, and those escaped to the UI thread. The RTF header sniff
+            // above guards the wrong-format case well and does nothing at all
+            // for the malformed-RTF case, which is the one Section 7.5 is
+            // about.
             throw new InvalidDataException("this file is not valid RTF, or is damaged.", ex);
         }
 
@@ -106,11 +117,25 @@ internal sealed class RtfFormat : IFlowFormatHandler
 
         var start = input.Position;
         var header = new byte[5];
-        var read = input.Read(header);
+
+        // ReadExactly, not Read (IA-115): a single Read is only guaranteed to
+        // fill the buffer for a FileStream, and a short read here would have
+        // refused a perfectly good file.
+        var read = 0;
+
+        try
+        {
+            input.ReadExactly(header);
+            read = header.Length;
+        }
+        catch (EndOfStreamException)
+        {
+            // Shorter than five bytes, so it cannot be RTF either.
+        }
 
         input.Position = start;
 
-        if (read < 5 || Encoding.ASCII.GetString(header) != @"{\rtf")
+        if (read < 5 || Encoding.ASCII.GetString(header) != "{\\rtf")
         {
             throw new InvalidDataException(
                 "this file does not begin with {\\rtf, so it is not a Rich Text file. "
@@ -129,11 +154,20 @@ internal sealed class RtfFormat : IFlowFormatHandler
     /// sheet - the first in the sheet's order wins, which is the shallower
     /// heading and the more likely one.
     /// </remarks>
+    /// <remarks>
+    /// Walks into lists, tables and sections (IA-115). It used to look only at
+    /// <c>document.Blocks.OfType&lt;Paragraph&gt;()</c>, so a heading inside a
+    /// table cell kept its size and weight but lost its style name, while the
+    /// same heading at the top level got one. It survived either way -
+    /// <c>StyleSheet</c>'s indexer maps null and unknown names to Normal - so
+    /// the only symptom was the Styles box going blank when the caret was in a
+    /// cell.
+    /// </remarks>
     private void GuessStyleNames(FlowDocument document)
     {
         var guessed = 0;
 
-        foreach (var paragraph in document.Blocks.OfType<WpfParagraph>())
+        foreach (var paragraph in Paragraphs(document.Blocks))
         {
             var sizePt = Units.DipsToPoints(paragraph.FontSize);
             var bold = paragraph.FontWeight.ToOpenTypeWeight() >= FontWeights.Bold.ToOpenTypeWeight();
@@ -162,6 +196,60 @@ internal sealed class RtfFormat : IFlowFormatHandler
         if (guessed > 0)
         {
             Log.Info($"RTF: {guessed} paragraphs were matched to a style by their formatting");
+        }
+    }
+
+    /// <summary>
+    /// Every paragraph in these blocks, including the ones inside lists,
+    /// tables and sections.
+    /// </summary>
+    private static IEnumerable<WpfParagraph> Paragraphs(IEnumerable<System.Windows.Documents.Block> blocks)
+    {
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case WpfParagraph paragraph:
+                    yield return paragraph;
+
+                    break;
+
+                case System.Windows.Documents.List list:
+                    foreach (var item in list.ListItems)
+                    {
+                        foreach (var inner in Paragraphs(item.Blocks))
+                        {
+                            yield return inner;
+                        }
+                    }
+
+                    break;
+
+                case System.Windows.Documents.Table table:
+                    foreach (var group in table.RowGroups)
+                    {
+                        foreach (var row in group.Rows)
+                        {
+                            foreach (var cell in row.Cells)
+                            {
+                                foreach (var inner in Paragraphs(cell.Blocks))
+                                {
+                                    yield return inner;
+                                }
+                            }
+                        }
+                    }
+
+                    break;
+
+                case Section section:
+                    foreach (var inner in Paragraphs(section.Blocks))
+                    {
+                        yield return inner;
+                    }
+
+                    break;
+            }
         }
     }
 

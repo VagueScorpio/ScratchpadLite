@@ -132,6 +132,28 @@ public static class IrNormalizer
 
         var result = new List<Inline>(inlines.Count);
 
+        // Merging used to be `previous.Text + normalized.Text` straight back
+        // into the list, which allocates a whole new string per merge: a
+        // paragraph of n adjacent same-style runs copied O(n²) characters, and
+        // real documents from some generators do emit one run per character
+        // (IA-068). The run at result[^1] is accumulated here instead and
+        // written back once, when something that is not part of it arrives.
+        //
+        // While this is non-null, result[^1] holds the right style and a stale
+        // Text. Only the style is read before the flush, so that is safe.
+        StringBuilder? pending = null;
+
+        void Flush()
+        {
+            if (pending is null)
+            {
+                return;
+            }
+
+            result[^1] = ((TextRun)result[^1]) with { Text = pending.ToString() };
+            pending = null;
+        }
+
         foreach (var inline in inlines)
         {
             switch (inline)
@@ -149,15 +171,18 @@ public static class IrNormalizer
                         && result[^1] is TextRun previous
                         && previous.Style == normalized.Style)
                     {
-                        result[^1] = previous with { Text = previous.Text + normalized.Text };
+                        pending ??= new StringBuilder(previous.Text);
+                        pending.Append(normalized.Text);
                         continue;
                     }
 
+                    Flush();
                     result.Add(normalized);
                     break;
                 }
 
                 case ImageRun image:
+                    Flush();
                     result.Add(image with
                     {
                         WidthPt = Round(image.WidthPt),
@@ -166,10 +191,13 @@ public static class IrNormalizer
                     break;
 
                 default:
+                    Flush();
                     result.Add(inline);
                     break;
             }
         }
+
+        Flush();
 
         // A paragraph with nothing in it and a paragraph with one empty run are
         // the same paragraph, and both end up here as an empty list.
@@ -211,7 +239,19 @@ public static class IrNormalizer
 
         var text = link.Trim();
 
-        return Uri.TryCreate(text, UriKind.Absolute, out var uri) ? uri.ToString() : text;
+        // Only the schemes the app actually honours (Section 7.5), which is
+        // what the remark above already describes. Uri.TryCreate succeeds for
+        // "C:\temp\x.txt", so a Windows path was being rewritten to
+        // file:///C:/temp/x.txt - the opposite of leaving a non-URL exactly as
+        // it was - and Uri.ToString() unescapes percent-encoding, so two links
+        // differing only in escaping collapsed to one string (IA-070). Fine for
+        // a comparison, wrong the moment this value is stored or navigated to.
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri))
+        {
+            return text;
+        }
+
+        return uri.Scheme is "http" or "https" or "mailto" ? uri.ToString() : text;
     }
 
     /// <summary>
@@ -277,7 +317,12 @@ public static class IrNormalizer
 
         var text = new StringBuilder();
 
-        text.Append("page: ").Append(document.Page).Append('\n');
+        // PageSetup's record ToString() formats its six doubles in the ambient
+        // culture, and every other number in this method passes
+        // InvariantCulture explicitly. So on a machine with a comma decimal
+        // separator one line of a failure dump read 72,5 and the rest 72.5, and
+        // two dumps taken under different cultures diffed spuriously (IA-064).
+        text.Append("page: ").Append(DescribePage(document.Page)).Append('\n');
 
         if (document.Meta.Count > 0)
         {
@@ -404,12 +449,27 @@ public static class IrNormalizer
         }
     }
 
+    /// <summary>
+    /// <see cref="PageSetup"/> in invariant form. Written out field by field
+    /// rather than through the record's <c>ToString()</c>, which follows the
+    /// ambient culture (IA-064).
+    /// </summary>
+    private static string DescribePage(PageSetup page) => string.Create(
+        CultureInfo.InvariantCulture,
+        $"{page.Paper} {(page.Landscape ? "landscape" : "portrait")} "
+        + $"margins {page.MarginTopPt:0.###}/{page.MarginBottomPt:0.###}/"
+        + $"{page.MarginLeftPt:0.###}/{page.MarginRightPt:0.###}pt");
+
     private static string Describe(Inline inline) => inline switch
     {
         TextRun run => $"run {Describe(run.Style)} {Quote(run.Text)}",
-        ImageRun image =>
+
+        // Invariant for the same reason as DescribePage: this interpolation
+        // had no culture of its own (IA-064).
+        ImageRun image => string.Create(
+            CultureInfo.InvariantCulture,
             $"image {image.Mime} {image.WidthPt:0.###}x{image.HeightPt:0.###}pt "
-            + $"{image.Data.Length} bytes alt={Quote(image.Alt)}",
+            + $"{image.Data.Length} bytes alt={Quote(image.Alt)}"),
         LineBreak => "break",
         _ => inline.ToString() ?? "?",
     };
@@ -428,14 +488,17 @@ public static class IrNormalizer
             parts.Add(size.ToString("0.###", CultureInfo.InvariantCulture) + "pt");
         }
 
-        if (style.Bold)
+        // A description that showed nothing for false would make the two
+        // readings of the old bool indistinguishable in exactly the place a
+        // failing round-trip test is read (IA-189).
+        if (style.Bold is { } bold)
         {
-            parts.Add("bold");
+            parts.Add(bold ? "bold" : "not-bold");
         }
 
-        if (style.Italic)
+        if (style.Italic is { } italic)
         {
-            parts.Add("italic");
+            parts.Add(italic ? "italic" : "not-italic");
         }
 
         if (style.Underline != UnderlineKind.None)

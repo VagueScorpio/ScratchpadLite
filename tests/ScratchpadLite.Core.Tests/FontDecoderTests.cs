@@ -359,11 +359,90 @@ public class LimitsTests
     [InlineData("C:\\windows\\fonts\\arial.ttf")]
     [InlineData("fonts/../../escape.ttf")]
     public void AnEntryNameThatClimbsOutOfTheArchiveIsRefused(string name) =>
-        Assert.Throws<FileTooLargeException>(() => Limits.CheckEntryName(name));
+        Assert.Throws<UnsafeEntryNameException>(() => Limits.CheckEntryName(name));
 
     [Theory]
     [InlineData("font.ttf")]
     [InlineData("subfolder/font.otf")]
     [InlineData("a.b/c.woff2")]
-    public void AnOrdinaryEntryNameIsAccepted(string name) => Limits.CheckEntryName(name);
+    /// <remarks>
+    /// The assertion is the point (IA-195). <see cref="Limits.CheckEntryName"/>
+    /// returns void, so this was a bare call whose pass condition was "nothing
+    /// threw" - which is what the test means, but left unsaid it reads as a
+    /// test that forgot to check anything. Said out loud it also records that
+    /// the acceptance is the absence of a refusal, not a positive answer.
+    /// </remarks>
+    public void AnOrdinaryEntryNameIsAccepted(string name) =>
+        Assert.Null(Record.Exception(() => Limits.CheckEntryName(name)));
+}
+
+/// <summary>
+/// The sfnt builder refuses what it cannot express (audit IA-164).
+/// </summary>
+/// <remarks>
+/// A glyph count above 65,535 and a unitsPerEm outside 16 to 16384 both reach
+/// the file through unchecked narrowing casts - the count into maxp, hhea and
+/// the table set, unitsPerEm into head. A wrapped value does not fail: it
+/// produces a structurally valid font describing the wrong thing, which is the
+/// worst of the available outcomes. Checked in Build, which is the only way in.
+/// </remarks>
+public class SfntTableValidationTests
+{
+    [Fact]
+    public void AnOrdinaryFontIsBuilt()
+    {
+        var tables = SfntTables.Build(Metrics(glyphs: 3, unitsPerEm: 1000), cffOutlines: true);
+
+        Assert.NotEmpty(tables);
+    }
+
+    [Fact]
+    public void AGlyphCountAnSfntCannotExpressIsRefused()
+    {
+        var tooMany = Assert.Throws<FontFormatException>(
+            () => SfntTables.Build(Metrics(glyphs: 65_536, unitsPerEm: 1000), cffOutlines: true));
+
+        Assert.Contains("65535", tooMany.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AGlyphCountExactlyAtTheLimitIsAccepted()
+    {
+        // The boundary matters: 65,535 is legal and must not be refused for
+        // being one too many, which is the mistake the sibling finding
+        // IA-174 was about in the zip reader.
+        var tables = SfntTables.Build(Metrics(glyphs: 65_535, unitsPerEm: 1000), cffOutlines: true);
+
+        Assert.NotEmpty(tables);
+    }
+
+    [Theory]
+    [InlineData(0)]             // every scaled metric becomes a division by zero
+    [InlineData(15)]
+    [InlineData(16_385)]
+    [InlineData(70_000)]        // wraps to 4464 as a ushort
+    public void AUnitsPerEmOutsideTheSpecIsRefused(int unitsPerEm)
+    {
+        Assert.Throws<FontFormatException>(
+            () => SfntTables.Build(Metrics(glyphs: 2, unitsPerEm), cffOutlines: true));
+    }
+
+    [Theory]
+    [InlineData(16)]
+    [InlineData(1000)]
+    [InlineData(2048)]
+    [InlineData(16_384)]
+    public void TheUnitsPerEmValuesRealFontsUseAreAccepted(int unitsPerEm)
+    {
+        var tables = SfntTables.Build(Metrics(glyphs: 2, unitsPerEm), cffOutlines: true);
+
+        Assert.NotEmpty(tables);
+    }
+
+    private static SfntTables.Metrics Metrics(int glyphs, int unitsPerEm) => new()
+    {
+        UnitsPerEm = unitsPerEm,
+        AdvanceWidths = Enumerable.Repeat(500d, glyphs).ToList(),
+        LeftSideBearings = Enumerable.Repeat(0d, glyphs).ToList(),
+    };
 }

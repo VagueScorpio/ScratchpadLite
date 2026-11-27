@@ -144,7 +144,12 @@ public static class GlyphList
 
     private static bool TryHex(ReadOnlySpan<char> text, out int value)
     {
-        if (!int.TryParse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value))
+        // AllowHexSpecifier alone, not HexNumber (IA-060), which also allows
+        // leading and trailing whitespace - so " 041" would have been taken
+        // as a code point. Unreachable today, because glyph names cannot
+        // contain spaces and this file's fields are whitespace-split; pinned
+        // so it stays unreachable.
+        if (!int.TryParse(text, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out value))
         {
             return false;
         }

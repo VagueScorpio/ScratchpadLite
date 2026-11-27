@@ -146,9 +146,27 @@ public partial class MainWindow
             {
                 var ir = DocumentIo.ToIr(session.View.Editor.Document, session, _styles);
 
+                // Cleared only when the write actually happened. It used to be
+                // cleared before the attempt, and the task was discarded, so a
+                // transient disk failure left that document's recovery copy
+                // stale until the user happened to type in it again - the
+                // safety net quietly disarmed for one tab, with a log line the
+                // only trace (IA-191).
                 session.EditedSinceRecoveryWrite = false;
 
-                _ = _recovery.WriteAsync(session, ir);
+                var tab = session;
+
+                _ = _recovery.WriteAsync(tab, ir).ContinueWith(
+                    written =>
+                    {
+                        if (written is { Status: TaskStatus.RanToCompletion, Result: false })
+                        {
+                            tab.EditedSinceRecoveryWrite = true;
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
             catch (Exception ex)
             {
@@ -360,7 +378,8 @@ public partial class MainWindow
                 continue;
             }
 
-            if (await SaveAsync(session, saveAs: false, fromAutoSave: true).ConfigureAwait(true))
+            if (await SaveAsync(session, saveAs: false, fromAutoSave: true, walked: ir)
+                .ConfigureAwait(true))
             {
                 _autoSave.Clear(session);
                 session.LastAutoSaveUtc = DateTime.UtcNow;
@@ -462,7 +481,7 @@ public partial class MainWindow
     {
         var dialog = new Dialogs.PageSetupDialog { Owner = this };
 
-        dialog.Show(Session.Page);
+        dialog.Describe(Session.Page);
 
         if (dialog.ShowDialog() != true)
         {
@@ -486,7 +505,7 @@ public partial class MainWindow
     {
         var dialog = new Dialogs.Preferences { Owner = this };
 
-        dialog.Show(_settings, _styles, SpellSupport.Languages());
+        dialog.Describe(_settings, _styles, SpellSupport.Languages());
 
         if (dialog.ShowDialog() != true)
         {
@@ -494,6 +513,16 @@ public partial class MainWindow
         }
 
         ApplyPreferences(dialog.Result);
+
+        // What the dialog quietly changed about what was typed. It clamps a
+        // number out of range rather than refusing it, which is the right
+        // behaviour and is what the suite asserts - but it then closed in the
+        // same breath, so typing 5 seconds saved 15 with nothing to say so
+        // (IA-081).
+        if (dialog.Adjustments.Count > 0)
+        {
+            Status.ShowMessage(string.Join(" ", dialog.Adjustments), transient: false);
+        }
     }
 
     /// <summary>
@@ -570,11 +599,27 @@ public partial class MainWindow
     /// list means "come to the front", which is what a second launch with no
     /// command line is asking for.
     /// </remarks>
-    private void OnFilesFromAnotherCopy(IReadOnlyList<string> files)
+    private void OnFilesFromAnotherCopy(SingleInstance.Batch batch)
     {
+        ArgumentNullException.ThrowIfNull(batch);
+
         ComeToTheFront();
 
-        _ = OpenHandedOverAsync(files);
+        // Said rather than left as nothing happening (IA-113). The copy that
+        // sent these has already told its log it succeeded and exited, so if
+        // this window stays silent the user gets no answer at all from either
+        // process - which is what double-clicking a file in a deeply nested
+        // folder used to do.
+        if (batch.Dropped > 0)
+        {
+            Status.ShowMessage(
+                batch.Dropped == 1
+                    ? "A file could not be opened because its path is too long."
+                    : $"{batch.Dropped} files could not be opened because their paths are too long.",
+                transient: false);
+        }
+
+        _ = OpenHandedOverAsync(batch.Files);
     }
 
     private async Task OpenHandedOverAsync(IReadOnlyList<string> files)

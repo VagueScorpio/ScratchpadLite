@@ -42,6 +42,198 @@ public class FormatCommandsTests
     private static Run FirstRun(RichTextBox rtb) =>
         ((Paragraph)rtb.Document.Blocks.First()).Inlines.OfType<Run>().First();
 
+    // --------------------------------------------------- decorations ----
+
+    /// <summary>
+    /// Striking through a partly underlined selection keeps the underline
+    /// (audit IA-145).
+    /// </summary>
+    /// <remarks>
+    /// The toggle read the decorations once for the whole selection and
+    /// applied one collection over all of it. Over a mixed selection
+    /// GetPropertyValue returns UnsetValue, which casts to null and was read as
+    /// "no decorations" - so the underline on part of the selection was
+    /// replaced by a strikethrough and lost from the lot.
+    /// </remarks>
+    [StaFact]
+    public void StrikingThroughAMixedSelectionKeepsTheUnderline()
+    {
+        var (first, second) = AppHost.InFocusedEditor(rtb =>
+        {
+            rtb.Document.Blocks.Clear();
+
+            var underlined = new Run("under") { TextDecorations = TextDecorations.Underline };
+            var plain = new Run("plain");
+
+            rtb.Document.Blocks.Add(new Paragraph(underlined) { Inlines = { plain } });
+
+            rtb.Selection.Select(rtb.Document.ContentStart, rtb.Document.ContentEnd);
+
+            FormatCommands.ToggleStrikethrough(rtb);
+
+            static (bool Strike, bool Under) Of(Run run)
+            {
+                var decorations = run.TextDecorations;
+
+                return (
+                    decorations.Any(d => d.Location == TextDecorationLocation.Strikethrough),
+                    decorations.Any(d => d.Location == TextDecorationLocation.Underline));
+            }
+
+            return (Of(underlined), Of(plain));
+        });
+
+        // Both struck through, and the one that was underlined still is.
+        Assert.True(first.Strike, "the underlined run was not struck through");
+        Assert.True(first.Under, "the underline was wiped off the underlined run");
+
+        Assert.True(second.Strike, "the plain run was not struck through");
+        Assert.False(second.Under, "the plain run gained an underline it never had");
+    }
+
+    // ------------------------------------------------ selection coverage ----
+
+    /// <summary>
+    /// A selection covering a list reaches every item, not just the first
+    /// (audit IA-033).
+    /// </summary>
+    /// <remarks>
+    /// ParagraphsIn followed Block.NextBlock, which cannot leave the ListItem
+    /// that holds it, so it stopped at the first bullet. Selecting three
+    /// bullets and pressing Centre moved one of them.
+    /// </remarks>
+    [StaFact]
+    public void FormattingASelectedListReachesEveryItem()
+    {
+        // A focused editor inside a shown window, because Selection.Select
+        // does nothing on a detached RichTextBox - which would make this test
+        // pass whatever ParagraphsIn did. SetSpacing rather than SetAlignment,
+        // because alignment goes through WPF's own Selection.ApplyPropertyValue
+        // and never touches the code under test.
+        var spaced = AppHost.InFocusedEditor(rtb =>
+        {
+            rtb.Document.Blocks.Clear();
+
+            var list = new List();
+
+            foreach (var text in new[] { "one", "two", "three" })
+            {
+                list.ListItems.Add(new ListItem(new Paragraph(new Run(text))));
+            }
+
+            rtb.Document.Blocks.Add(list);
+            rtb.Selection.Select(rtb.Document.ContentStart, rtb.Document.ContentEnd);
+
+            FormatCommands.SetSpacing(rtb, beforePt: 9, afterPt: null);
+
+            return list.ListItems
+                .Select(item => item.Blocks.FirstBlock)
+                .OfType<Paragraph>()
+                .Count(p => Math.Abs(p.Margin.Top - 12) < 0.5);     // 9 pt is 12 DIP
+        });
+
+        Assert.Equal(3, spaced);
+    }
+
+    /// <summary>
+    /// Formatting a selection of one paragraph touches only that paragraph.
+    /// </summary>
+    /// <remarks>
+    /// The weaker half of IA-033. The walk is now bounded by comparing against
+    /// the selection's end pointer rather than looking out for its last
+    /// paragraph by reference, so it cannot run past the selection by
+    /// construction. No arrangement was found that makes the OLD code overrun
+    /// in a test - every one tried terminated for a different reason - so this
+    /// asserts the property rather than reproducing the fault, and would not
+    /// have caught it. Recorded that way in the audit's Fix Log.
+    /// </remarks>
+    [StaFact]
+    public void FormattingOneParagraphLeavesItsNeighboursAlone()
+    {
+        var tops = AppHost.InFocusedEditor(rtb =>
+        {
+            rtb.Document.Blocks.Clear();
+
+            foreach (var text in new[] { "first", "second", "third" })
+            {
+                rtb.Document.Blocks.Add(new Paragraph(new Run(text)));
+            }
+
+            var blocks = rtb.Document.Blocks.OfType<Paragraph>().ToList();
+
+            rtb.Selection.Select(blocks[0].ContentStart, blocks[0].ContentEnd);
+
+            FormatCommands.SetSpacing(rtb, beforePt: 9, afterPt: null);
+
+            return blocks.Select(p => p.Margin.Top).ToList();
+        });
+
+        Assert.Equal(12, tops[0], 1);                       // 9 pt is 12 DIP
+        Assert.True(double.IsNaN(tops[1]), "the next paragraph was formatted too");
+        Assert.True(double.IsNaN(tops[2]), "a later paragraph was formatted too");
+    }
+
+    // -------------------------------------------------- paragraph dialog ----
+
+    /// <summary>
+    /// Opening the Paragraph dialog and pressing OK without changing anything
+    /// leaves the paragraph alone (audit IA-034).
+    /// </summary>
+    /// <remarks>
+    /// A Paragraph's Margin starts as Thickness(NaN), which is auto, and
+    /// ReadParagraph used to report that as 0 - on the reasoning, written into
+    /// the comment, that "the flow layout draws auto as no margin". Measured,
+    /// that is false: three paragraphs with auto margins occupy 106.4 DIP and
+    /// the same three with Thickness(0) occupy 63.8. So the dialog showed 0,
+    /// Commit read 0 back, and ApplyParagraph wrote an explicit 0 over the
+    /// auto margin - permanently collapsing the spacing of every selected
+    /// paragraph, for a user who only looked.
+    /// </remarks>
+    [StaFact]
+    public void ReadingAParagraphAndApplyingItBackChangesNothing()
+    {
+        var rtb = NewEditor();
+        SelectAll(rtb);
+
+        var paragraph = (Paragraph)rtb.Document.Blocks.First();
+        var before = paragraph.Margin;
+
+        // An untouched paragraph really is auto; if this ever stops being true
+        // the rest of the test is not exercising what it claims to.
+        Assert.True(double.IsNaN(before.Top), "a new paragraph's margin should be auto");
+
+        var look = FormatCommands.ReadParagraph(rtb);
+
+        // Auto has to survive the read, or the dialog cannot tell it from a
+        // real zero.
+        Assert.True(look.BeforePt is { } b && double.IsNaN(b));
+        Assert.True(look.LeftPt is { } l && double.IsNaN(l));
+
+        FormatCommands.ApplyParagraph(rtb, look);
+
+        var after = ((Paragraph)rtb.Document.Blocks.First()).Margin;
+
+        Assert.True(double.IsNaN(after.Top), "space before was overwritten with an explicit value");
+        Assert.True(double.IsNaN(after.Bottom), "space after was overwritten with an explicit value");
+        Assert.True(double.IsNaN(after.Left), "the left indent was overwritten");
+        Assert.True(double.IsNaN(after.Right), "the right indent was overwritten");
+    }
+
+    [StaFact]
+    public void AParagraphMeasurementTheUserDoesSetIsStillApplied()
+    {
+        // The fix must not turn into "ignore the dialog".
+        var rtb = NewEditor();
+        SelectAll(rtb);
+
+        FormatCommands.ApplyParagraph(rtb, new FormatCommands.ParagraphLook { BeforePt = 12 });
+
+        var margin = ((Paragraph)rtb.Document.Blocks.First()).Margin;
+
+        Assert.False(double.IsNaN(margin.Top));
+        Assert.Equal(16, margin.Top, 1);        // 12 pt is 16 DIP
+    }
+
     // ------------------------------------------------------------- bold ----
 
     [StaFact]
@@ -396,6 +588,54 @@ public class FormatCommandsTests
         Assert.Equal("THE QUICK BROWN FOX", string.Concat(runs.Select(r => r.Text)));
     }
 
+    /// <summary>
+    /// Title Case reads the whole selection, not one run at a time.
+    /// </summary>
+    /// <remarks>
+    /// A run boundary is a formatting boundary and not a word boundary, and the
+    /// casing used to be computed per run: "The" with its first two letters
+    /// bold is two runs, so Title Case gave "ThE ..." - each run title-cased
+    /// from its own first character (IA-146). Sentence case started a new
+    /// capital at every run boundary for the same reason.
+    /// </remarks>
+    [StaFact]
+    public void ChangeCase_ReadsWordsAcrossRunBoundaries()
+    {
+        var rtb = NewEditor();
+
+        // Bold "Th" of "The", which splits the first word into two runs.
+        var start = rtb.Document.ContentStart.GetPositionAtOffset(1)!;
+        rtb.Selection.Select(start, start.GetPositionAtOffset(2)!);
+        FormatCommands.ToggleBold(rtb);
+
+        SelectAll(rtb);
+        FormatCommands.ChangeCase(rtb, CaseMode.Title);
+
+        var runs = ((Paragraph)rtb.Document.Blocks.First()).Inlines.OfType<Run>().ToList();
+
+        Assert.True(runs.Count > 1, "the bold run should still be separate");
+        Assert.Equal("The Quick Brown Fox", string.Concat(runs.Select(r => r.Text)));
+    }
+
+    /// <summary>Sentence case, with the sentence split across runs.</summary>
+    [StaFact]
+    public void ChangeCase_SentenceDoesNotRestartAtARunBoundary()
+    {
+        var rtb = NewEditor();
+
+        var start = rtb.Document.ContentStart.GetPositionAtOffset(1)!;
+        rtb.Selection.Select(start.GetPositionAtOffset(4)!, start.GetPositionAtOffset(9)!);
+        FormatCommands.ToggleBold(rtb);
+
+        SelectAll(rtb);
+        FormatCommands.ChangeCase(rtb, CaseMode.Sentence);
+
+        var runs = ((Paragraph)rtb.Document.Blocks.First()).Inlines.OfType<Run>().ToList();
+
+        Assert.True(runs.Count > 1, "the bold run should still be separate");
+        Assert.Equal("The quick brown fox", string.Concat(runs.Select(r => r.Text)));
+    }
+
     [StaFact]
     public void ChangeCase_WithNoSelection_DoesNothing()
     {
@@ -599,4 +839,57 @@ public class FormatCommandsTests
     [InlineData("line\r\nbreak", 2)]
     public void CountWords_HandlesTheAwkwardCases(string text, int expected) =>
         Assert.Equal(expected, EditorView.CountWords(text));
+}
+
+/// <summary>
+/// The status bar's line number (audit IA-156).
+/// </summary>
+/// <remarks>
+/// It was counted by walking Document.Blocks, which holds top-level blocks
+/// only. A paragraph inside a ListItem or a TableCell is never in that
+/// collection, so the reference comparison never matched, the loop ran to the
+/// end, and the status bar showed the total number of top-level blocks plus
+/// one - a number with no meaning. Every paragraph of a list also counted as
+/// the single List block holding it.
+/// </remarks>
+public class CaretLineTests
+{
+    [StaFact]
+    public void ParagraphsInsideListsAndTablesAreCounted()
+    {
+        var texts = AppHost.Run(() =>
+        {
+            var document = new FlowDocument();
+
+            document.Blocks.Add(new Paragraph(new Run("first")));
+
+            var list = new List();
+            list.ListItems.Add(new ListItem(new Paragraph(new Run("bullet one"))));
+            list.ListItems.Add(new ListItem(new Paragraph(new Run("bullet two"))));
+            document.Blocks.Add(list);
+
+            var table = new System.Windows.Documents.Table();
+            var group = new TableRowGroup();
+            var row = new TableRow();
+            row.Cells.Add(new TableCell(new Paragraph(new Run("in a cell"))));
+            group.Rows.Add(row);
+            table.RowGroups.Add(group);
+            document.Blocks.Add(table);
+
+            document.Blocks.Add(new Paragraph(new Run("last")));
+
+            return EditorView.ParagraphsInOrder(document.Blocks)
+                .Select(p => new TextRange(p.ContentStart, p.ContentEnd).Text)
+                .ToList();
+        });
+
+        // Five paragraphs, in document order - not the three top-level blocks
+        // the old count saw. The bullet marker is part of what WPF reports as
+        // a list item's text, so these are matched by content.
+        Assert.Equal(5, texts.Count);
+
+        Assert.Equal(
+            ["first", "bullet one", "bullet two", "in a cell", "last"],
+            texts.Select(t => t.Replace("•", "").Replace("\t", "").Trim()).ToList());
+    }
 }

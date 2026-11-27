@@ -165,7 +165,9 @@ internal static class SpellSupport
             return;
         }
 
-        AppendWord(AppPaths.UserDictionaryFile, word.Trim());
+        // The editor's own language, so Windows files the word under the
+        // language the user is actually writing in rather than under en-US.
+        AppendWord(AppPaths.UserDictionaryFile, word.Trim(), editor.Language?.IetfLanguageTag);
 
         editor.SpellCheck.CustomDictionaries.Clear();
         AttachUserDictionary(editor);
@@ -175,7 +177,7 @@ internal static class SpellSupport
     /// Appends a word to a .lex file, creating it with the header Windows wants
     /// (Section 6.11): UTF-16, one word per line, <c>#LID 1033</c> first.
     /// </summary>
-    internal static void AppendWord(string path, string word)
+    internal static void AppendWord(string path, string word, string? language = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
@@ -193,7 +195,7 @@ internal static class SpellSupport
             // Rewritten rather than appended to: the file is UTF-16 with a BOM,
             // and appending to it means getting the encoding of the append
             // exactly right every time rather than once.
-            Write(path, words);
+            Write(path, words, language);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -232,14 +234,55 @@ internal static class SpellSupport
     }
 
     /// <summary>Writes a .lex file: the header line, then the words.</summary>
-    internal static void Write(string path, IEnumerable<string> words)
+    /// <param name="language">
+    /// The language the dictionary belongs to, as an IETF tag. Null or unknown
+    /// falls back to en-US.
+    /// </param>
+    internal static void Write(string path, IEnumerable<string> words, string? language = null)
     {
-        // 1033 is en-US. Windows reads the header to decide which language the
-        // dictionary belongs to, and a file without it is ignored in silence.
-        var lines = new List<string> { "#LID 1033" };
+        // Windows reads this header to decide which language the dictionary
+        // belongs to, and a file without it is ignored in silence.
+        //
+        // It used to be the literal "#LID 1033" - en-US - whatever language the
+        // document was in. So someone writing in German added a word to their
+        // custom dictionary and Windows filed it under English: the word stayed
+        // underlined, and adding it again did nothing, because it was already
+        // there under the wrong language.
+        var lines = new List<string> { $"#LID {LanguageId(language)}" };
         lines.AddRange(words);
 
         FileOpsWrite(path, lines);
+    }
+
+    /// <summary>
+    /// The Windows LCID for an IETF language tag, or en-US's.
+    /// </summary>
+    /// <remarks>
+    /// 4096 is what .NET gives a culture Windows does not know, which is no use
+    /// in this header, so it falls back too - as does <c>zxx</c>, the "no
+    /// language" tag this file uses to turn spell check off for a paragraph.
+    /// </remarks>
+    private static int LanguageId(string? language)
+    {
+        const int EnglishUnitedStates = 1033;
+        const int CultureNotFound = 4096;
+
+        if (string.IsNullOrWhiteSpace(language)
+            || language.Equals(NoLanguageTag, StringComparison.OrdinalIgnoreCase))
+        {
+            return EnglishUnitedStates;
+        }
+
+        try
+        {
+            var lcid = System.Globalization.CultureInfo.GetCultureInfo(language).LCID;
+
+            return lcid is 0 or CultureNotFound ? EnglishUnitedStates : lcid;
+        }
+        catch (System.Globalization.CultureNotFoundException)
+        {
+            return EnglishUnitedStates;
+        }
     }
 
     private static void FileOpsWrite(string path, IReadOnlyList<string> lines) =>

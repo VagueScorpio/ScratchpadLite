@@ -128,12 +128,8 @@ public static class Sfnt
     /// Reads a table directory. Accepts a single font; for a collection, use
     /// <see cref="ReadCollection"/>.
     /// </summary>
-    public static IReadOnlyList<Table> ReadTables(ReadOnlySpan<byte> font)
-    {
-        var (flavor, tables) = ReadTablesAt(font, 0);
-        _ = flavor;
-        return tables;
-    }
+    public static IReadOnlyList<Table> ReadTables(ReadOnlySpan<byte> font) =>
+        ReadTablesAt(font, 0).Tables;
 
     /// <summary>Reads the flavor and tables of the font at <paramref name="start"/>.</summary>
     public static (uint Flavor, IReadOnlyList<Table> Tables) ReadTablesAt(ReadOnlySpan<byte> font, int start)
@@ -179,6 +175,13 @@ public static class Sfnt
     /// Reads every font in a .ttc or .otc collection. A single font comes back
     /// as a collection of one, so callers do not need two code paths.
     /// </summary>
+    /// <remarks>
+    /// No caller: FontInspector walks a collection through <see cref="FontOffsets"/>
+    /// and <see cref="ReadTablesAt"/> instead, which is this method split in
+    /// two. Kept because it is the readable form of that pair and a collection
+    /// reader is the obvious thing to reach for, but it is not on any path the
+    /// app takes - so a change here is not covered by the suite (IA-093).
+    /// </remarks>
     public static IReadOnlyList<IReadOnlyList<Table>> ReadCollection(ReadOnlySpan<byte> font)
     {
         if (font.Length < 12)
@@ -366,22 +369,30 @@ public static class Sfnt
     /// </summary>
     internal static uint Checksum(ReadOnlySpan<byte> data)
     {
-        uint sum = 0;
-        var whole = data.Length & ~3;
-
-        for (var i = 0; i < whole; i += 4)
+        // Written unchecked by construction rather than by the project's build
+        // settings. The remark above said "which is why it is unchecked" while
+        // nothing here said so: it is correct today because
+        // Directory.Build.props sets no CheckForOverflowUnderflow, and would
+        // have started throwing silently if that ever changed (IA-099).
+        unchecked
         {
-            sum += BinaryPrimitives.ReadUInt32BigEndian(data[i..]);
-        }
+            uint sum = 0;
+            var whole = data.Length & ~3;
 
-        if (whole != data.Length)
-        {
-            Span<byte> tail = stackalloc byte[4];
-            data[whole..].CopyTo(tail);
-            sum += BinaryPrimitives.ReadUInt32BigEndian(tail);
-        }
+            for (var i = 0; i < whole; i += 4)
+            {
+                sum += BinaryPrimitives.ReadUInt32BigEndian(data[i..]);
+            }
 
-        return sum;
+            if (whole != data.Length)
+            {
+                Span<byte> tail = stackalloc byte[4];
+                data[whole..].CopyTo(tail);
+                sum += BinaryPrimitives.ReadUInt32BigEndian(tail);
+            }
+
+            return sum;
+        }
     }
 
     /// <summary>

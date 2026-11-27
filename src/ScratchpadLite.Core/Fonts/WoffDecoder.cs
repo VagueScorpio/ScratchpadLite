@@ -82,10 +82,22 @@ public static class WoffDecoder
 
             var stored = data.AsSpan((int)offset, (int)compressedLength);
 
-            // The spec's rule, and it is this way round: compLength equal to
+            // The spec's rule, and it is this way round: compLength EQUAL to
             // origLength means the table was stored as is, because deflating it
             // did not help. Anything else is deflated.
-            var bytes = compressedLength >= originalLength
+            //
+            // The test was >=, so compLength GREATER than origLength - which
+            // the format makes invalid - was taken as stored-as-is and
+            // silently truncated to origLength bytes: a malformed WOFF was
+            // accepted with a short table instead of being refused (IA-095).
+            if (compressedLength > originalLength)
+            {
+                throw new FontFormatException(
+                    $"table {Sfnt.TagToString(tag)} says it compressed to {compressedLength} "
+                    + $"bytes from {originalLength}, which is not possible");
+            }
+
+            var bytes = compressedLength == originalLength
                 ? stored[..(int)originalLength].ToArray()
                 : Inflate(stored, originalLength, tag);
 
@@ -123,11 +135,22 @@ public static class WoffDecoder
         return output;
     }
 
+    /// <remarks>
+    /// The fast path used to be <c>buffer.AsSpan(buffer.Offset, buffer.Count)</c>.
+    /// <c>ArraySegment&lt;T&gt;.AsSpan()</c> already applies <c>Offset</c>, and
+    /// the three-argument overload starts at <c>Offset + start</c>, so passing
+    /// the offset as the start skipped twice it (IA-173). It has never
+    /// executed: every stream that reaches here is built by
+    /// <c>FontPreparer.AsStream</c> as a non-exposable MemoryStream, so
+    /// TryGetBuffer returns false and the copy below is what runs. Which is
+    /// why the bug sat there - the optimisation it was written for never
+    /// happened either.
+    /// </remarks>
     private static byte[] ReadAll(Stream stream)
     {
         if (stream is MemoryStream memory && memory.TryGetBuffer(out var buffer))
         {
-            return buffer.AsSpan(buffer.Offset, buffer.Count).ToArray();
+            return buffer.AsSpan().ToArray();
         }
 
         using var copy = new MemoryStream();

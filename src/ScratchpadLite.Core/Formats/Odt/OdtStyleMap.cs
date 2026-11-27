@@ -60,13 +60,94 @@ internal static class OdtStyleMap
         return null;
     }
 
-    /// <summary>A style name as ODT spells it: spaces become <c>_20_</c>.</summary>
-    internal static string Encode(string name) =>
-        name.Replace(" ", "_20_", StringComparison.Ordinal);
+    /// <summary>
+    /// A style name as ODT spells it. <c>style:name</c> is an NCName, so every
+    /// character outside that set becomes <c>_xx_</c> - a space being
+    /// <c>_20_</c>, which is the form ODF documents already use.
+    /// </summary>
+    /// <remarks>
+    /// Only the space was escaped before, and everything else passed through:
+    /// a style a user adds to <c>data/styles.json</c> as "My Style!" was
+    /// written as <c>style:name="My_20_Style!"</c>, which is not a valid
+    /// NCName and can draw a repair prompt (IA-107). The app's own eleven
+    /// style names are all safe, so this needs a hand-edited styles.json to
+    /// reach.
+    /// <para>
+    /// An NCName cannot start with a digit, a dot or a hyphen, so a first
+    /// character that is not a letter is escaped even though the same
+    /// character would pass anywhere else. That keeps <see cref="Decode"/> the
+    /// exact inverse, which a bare prefix would not: "1st Heading" becomes
+    /// <c>_31_st_20_Heading</c> and comes back whole.
+    /// </para>
+    /// </remarks>
+    internal static string Encode(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return name;
+        }
+
+        var encoded = new System.Text.StringBuilder(name.Length + 8);
+
+        for (var i = 0; i < name.Length; i++)
+        {
+            var c = name[i];
+            var allowed = i == 0
+                ? char.IsAsciiLetter(c)
+                : char.IsAsciiLetterOrDigit(c) || c is '-' or '.';
+
+            if (allowed)
+            {
+                encoded.Append(c);
+            }
+            else
+            {
+                encoded.Append('_')
+                    .Append(((int)c).ToString("x2", System.Globalization.CultureInfo.InvariantCulture))
+                    .Append('_');
+            }
+        }
+
+        return encoded.ToString();
+    }
 
     /// <summary>An ODT style name with its escapes undone.</summary>
-    internal static string Decode(string name) =>
-        name.Replace("_20_", " ", StringComparison.Ordinal);
+    /// <remarks>
+    /// Undoes <see cref="Encode"/>, and leaves an <c>_xx_</c> it does not
+    /// recognise alone. The old pair turned any literal <c>A_20_B</c> in a
+    /// document into "A B"; that is unchanged for a name this program did not
+    /// write, since the two are indistinguishable once in the file.
+    /// </remarks>
+    internal static string Decode(string name)
+    {
+        if (string.IsNullOrEmpty(name) || !name.Contains('_', StringComparison.Ordinal))
+        {
+            return name;
+        }
+
+        var decoded = new System.Text.StringBuilder(name.Length);
+
+        for (var i = 0; i < name.Length; i++)
+        {
+            if (name[i] == '_'
+                && i + 3 < name.Length
+                && name[i + 3] == '_'
+                && int.TryParse(
+                    name.AsSpan(i + 1, 2),
+                    System.Globalization.NumberStyles.HexNumber,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var code))
+            {
+                decoded.Append((char)code);
+                i += 3;
+                continue;
+            }
+
+            decoded.Append(name[i]);
+        }
+
+        return decoded.ToString();
+    }
 
     /// <summary>
     /// A list definition with one marker, for all nine levels.
@@ -161,22 +242,49 @@ internal static class OdtStyleMap
     /// and it is why the rights check before embedding matters just as
     /// much.</para>
     /// </remarks>
+    /// <remarks>
+    /// Deduplicated by <c>style:name</c>, which ODF requires to be unique, and
+    /// the embedded faces win.
+    /// <para>
+    /// The two built-in declarations used to be emitted unconditionally, and an
+    /// embedded family's Regular face is declared under the bare family name -
+    /// so embedding Calibri, this app's own default font, produced two
+    /// <c>style:font-face</c> elements called "Calibri" (IA-178). That is
+    /// invalid ODF, and a reader takes the first: the one with no
+    /// <c>svg:font-face-src</c>. The embedded file was then ignored and the
+    /// feature silently did nothing - on the most ordinary document there is.
+    /// The careful reasoning about uniqueness among the four faces, below,
+    /// never considered the two constants.
+    /// </para>
+    /// </remarks>
     internal static XElement FontFaceDeclarations(IEnumerable<EmbeddedFont>? embedded = null)
     {
-        var declarations = new XElement(
-            OdtXml.Office + "font-face-decls",
-            new XElement(
-                OdtXml.Style + "font-face",
-                new XAttribute(OdtXml.Style + "name", "Calibri"),
-                new XAttribute(OdtXml.Svg + "font-family", "Calibri")),
-            new XElement(
-                OdtXml.Style + "font-face",
-                new XAttribute(OdtXml.Style + "name", "Consolas"),
-                new XAttribute(OdtXml.Svg + "font-family", "Consolas")));
+        var declarations = new XElement(OdtXml.Office + "font-face-decls");
+        var named = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        // The embedded faces go in first, so a built-in name that collides
+        // with one is the declaration that gets dropped.
         foreach (var font in embedded ?? [])
         {
-            declarations.Add(EmbeddedFace(font));
+            var face = EmbeddedFace(font);
+
+            if (face.Attribute(OdtXml.Style + "name")?.Value is { } name && named.Add(name))
+            {
+                declarations.Add(face);
+            }
+        }
+
+        foreach (var builtIn in new[] { "Calibri", "Consolas" })
+        {
+            if (!named.Add(builtIn))
+            {
+                continue;
+            }
+
+            declarations.Add(new XElement(
+                OdtXml.Style + "font-face",
+                new XAttribute(OdtXml.Style + "name", builtIn),
+                new XAttribute(OdtXml.Svg + "font-family", builtIn)));
         }
 
         return declarations;
@@ -333,4 +441,28 @@ internal static class OdtStyleMap
                     new XAttribute(OdtXml.Fo + "margin-left", OdtXml.Points(page.MarginLeftPt)),
                     new XAttribute(OdtXml.Fo + "margin-right", OdtXml.Points(page.MarginRightPt)))));
     }
+
+    /// <summary>
+    /// The master page that points at <see cref="PageLayout"/>.
+    /// </summary>
+    /// <remarks>
+    /// Without this the page layout is written and nothing refers to it. ODF
+    /// applies page geometry through a master page, so every other reader fell
+    /// back to its own default - save A4 landscape with custom margins, open it
+    /// in LibreOffice, and get Letter portrait. This program alone honoured the
+    /// setting, because its reader looks the layout up directly, which is how
+    /// the gap stayed invisible: round-tripping proved only that it agreed with
+    /// itself.
+    /// <para>
+    /// Named "Standard" because that is the name ODF's own default paragraph
+    /// style expects to find.
+    /// </para>
+    /// </remarks>
+    internal static XElement MasterStyles() =>
+        new(
+            OdtXml.Office + "master-styles",
+            new XElement(
+                OdtXml.Style + "master-page",
+                new XAttribute(OdtXml.Style + "name", "Standard"),
+                new XAttribute(OdtXml.Style + "page-layout-name", "SpPage")));
 }

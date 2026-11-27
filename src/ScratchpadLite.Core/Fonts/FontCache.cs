@@ -42,6 +42,12 @@ public static class FontCache
             return null;
         }
 
+        // The same guard Remove has always had. See IsAPlainName.
+        if (!IsAPlainName(cachedFileName, "read"))
+        {
+            return null;
+        }
+
         try
         {
             var path = Path.Combine(AppPaths.FontCacheDir, cachedFileName);
@@ -115,16 +121,38 @@ public static class FontCache
             return;
         }
 
-        // Guards against an index entry whose name has a path in it reaching
-        // outside the cache folder.
-        var name = Path.GetFileName(cachedFileName);
-        if (name != cachedFileName)
+        if (!IsAPlainName(cachedFileName, "delete"))
         {
-            Log.Warn($"refusing to delete a cache entry with a path in its name: {cachedFileName}");
             return;
         }
 
-        TryDelete(Path.Combine(AppPaths.FontCacheDir, name));
+        TryDelete(Path.Combine(AppPaths.FontCacheDir, cachedFileName));
+    }
+
+    /// <summary>
+    /// Whether a cached file name is a bare name rather than a path.
+    /// </summary>
+    /// <remarks>
+    /// These names come out of <c>index.json</c>, which is a file on disk that
+    /// anything can edit, so they are untrusted input however ordinary they
+    /// look. <c>Remove</c> guarded against this and <c>TryRead</c> did not:
+    /// a name like <c>..\..\Windows\win.ini</c> was combined onto the cache
+    /// folder and read. Nothing good came of it - the bytes would not parse as
+    /// a font - but reading an arbitrary file because a config file asked is
+    /// not a thing to leave in, and the asymmetry was the real defect: one of
+    /// the two paths had already decided this mattered.
+    /// </remarks>
+    private static bool IsAPlainName(string cachedFileName, string verb)
+    {
+        if (Path.GetFileName(cachedFileName) == cachedFileName
+            && !Path.IsPathRooted(cachedFileName))
+        {
+            return true;
+        }
+
+        Log.Warn($"refusing to {verb} a cache entry with a path in its name: {cachedFileName}");
+
+        return false;
     }
 
     public static string Sha1(Stream input)
@@ -142,7 +170,7 @@ public static class FontCache
         return Convert.ToHexStringLower(hash);
     }
 
-    private static void TryDelete(string path)
+    internal static void TryDelete(string path)
     {
         try
         {

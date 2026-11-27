@@ -645,44 +645,84 @@ it took, and exits. It is there for the build script.
    embedding on and the ones in your `fonts/` folder go back in; a font that
    only ever existed inside that document is gone, and the original file on
    disk still has it.
-9. **Gaps in WPF's text engine:** no all-caps character format (use Change Case,
+9. **Resizing a picture cannot be undone.** Dragging a picture's corner changes
+   its size straight away, and Ctrl+Z will not put the old size back — undo in
+   WPF's editor tracks the text, and a picture's size is a property of the
+   picture rather than part of the text. The document is marked as changed, so
+   you will still be asked to save. To get the old size back, use Picture
+   Properties and type it, or close without saving.
+10. **Gaps in WPF's text engine:** no all-caps character format (use Change Case,
    which changes the letters), no letter spacing, small caps only on fonts that
    support it, and wavy underline is drawn approximately. A file that already
    uses all-caps or letter spacing keeps them when you save it back.
-10. **Markdown and plain text lose formatting.** The save warning says what.
-11. **RTF goes through WPF's own converter.** Paragraph style names are not kept
+11. **Markdown and plain text lose formatting.** The save warning says what.
+12. **RTF goes through WPF's own converter.** Paragraph style names are not kept
     and some features are best effort.
-12. **A table selection is a stretch of the document, not a rectangle.** Drag
+13. **A table selection is a stretch of the document, not a rectangle.** Drag
     across cells and WPF widens the selection to whole rows. Scratchpad Lite
     works out what you really swept from the cells the mouse went between, so
     merging a column works — but selecting cells with the keyboard and merging
     them merges the whole block between them.
-13. **Find and replace stops at a paragraph.** A match cannot span two
+14. **Find and replace stops at a paragraph.** A match cannot span two
     paragraphs, a line break, a table cell boundary or a picture, because a
     replacement across one of those would destroy the break it crossed.
-14. **Replacing the text of a link removes the link.** Replace All over a word
+15. **Replacing the text of a link removes the link.** Replace All over a word
     that happens to be inside a hyperlink leaves the new word as plain text.
     Use Ctrl+K to put the link back.
-15. **Not a page-layout program.** The editor shows one continuous page-width
+16. **Not a page-layout program.** The editor shows one continuous page-width
     column; pages are only split for printing and PDF. Headers, footers, columns
     and footnotes are out of scope for version 1.
-16. **Very large documents get slower,** because WPF's rich text control is not
+17. **Very large documents get slower,** because WPF's rich text control is not
     built for book-length files. Measured: a keystroke settles in about 3 ms at
     20 pages, 6 ms at 100, 19 ms at 300 and 90 ms at 600. Spell check is not
     the cause — the same numbers come out with it off.
-17. **PDF export cannot be given a file name.** It prints to Microsoft Print to
+18. **PDF export cannot be given a file name.** It prints to Microsoft Print to
     PDF, and that printer shows Windows' own Save As dialog — there is no way to
     pass a path through to it, so the app lets Windows ask rather than asking
     you twice.
-18. **AutoSave will not save a document you have never saved.** Save it once
+19. **AutoSave will not save a document you have never saved.** Save it once
     and AutoSave looks after it from then on. Crash recovery covers it in the
     meantime.
-19. **A recovered document is not your file.** Restoring from the Recover
+20. **A recovered document is not your file.** Restoring from the Recover
     Documents dialog opens the work as an unsaved tab; you decide whether it
     replaces what is on disk.
-20. **Formatting marks stop part way through a very long paragraph.** The dots
+21. **Formatting marks stop part way through a very long paragraph.** The dots
     and arrows are drawn for about twenty thousand characters of visible text;
     past that the paragraph marks carry on alone. Each dot costs a question to
     the layout engine about where that character landed, and a paragraph long
     enough to reach the limit is longer than a screenful anyway.
-21. **The `.exe` is not signed,** so SmartScreen warns on first run.
+22. **The `.exe` is not signed,** so SmartScreen warns on first run.
+23. **A page size this program does not know becomes Letter.** It knows Letter,
+    Legal, A4, A5 and Tabloid. Open a document in any other size — B5, or
+    Executive from another word processor — and you are told, once, when it
+    opens; but the document now says Letter, and saving it writes Letter. The
+    margins survive. The page does not, because a document here carries the
+    *name* of a paper rather than a measurement of one.
+24. **Saving a Markdown document rewrites its pictures before the text is
+    safely written.** The pictures beside a `.md` file live in their own folder
+    and are written at their final location, while the document itself is still
+    in a temporary file. If the last step then fails — the file is open in
+    another program, the disk is full — you keep your old `.md` next to the new
+    pictures. Nothing is lost that was not already saved, but the two no longer
+    match. Only files this program named itself (`image1.png` and the like) are
+    ever replaced; anything else you put in that folder is left alone.
+25. **A Type 1 font whose FontMatrix stretches or slants it is refused.** Almost
+    all of them scale both directions equally, which is what this program can
+    convert. One that scales the two directions differently, or bakes a slant
+    into the matrix, is reported in the Font Report rather than converted,
+    because converting it would have produced a font that renders wrongly with
+    nothing to say so.
+
+26. **Markdown cannot say "not bold" inside a heading.** A heading is written
+    as `# Chapter One`, and every Markdown reader shows that in bold; there is
+    no syntax for "but not this one word". So if you un-bold part of a heading
+    and save as Markdown, the whole heading still reads as bold when the file
+    is opened again. Saving as `.docx` or `.odt` keeps it, because both of
+    those can record it.
+
+27. **A half-transparent highlight becomes a solid one when saved.** Scratchpad
+    Lite records a colour as a colour, and so do Word and LibreOffice files:
+    none of the three has a place to put "40% opaque". Text highlighted with a
+    partly transparent colour — which can only arrive by pasting from another
+    program — is saved with that colour at full strength rather than losing it
+    altogether.

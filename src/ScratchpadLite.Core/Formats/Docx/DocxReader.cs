@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
@@ -45,6 +46,22 @@ internal static class DocxReader
 
         var warnings = new List<string>();
 
+        // Section 7.5's archive guards run at the dispatch boundary, because
+        // DocxFormat declares IPackagedFormat - see DocumentIo. They are also
+        // applied here, for a caller that reaches the reader directly, which
+        // the tests do. Cheap: the central directory is already in memory.
+        if (input.CanSeek)
+        {
+            var start = input.Position;
+
+            using (var archive = new ZipArchive(input, ZipArchiveMode.Read, leaveOpen: true))
+            {
+                Limits.CheckZip(archive);
+            }
+
+            input.Position = start;
+        }
+
         using var package = WordprocessingDocument.Open(input, isEditable: false);
 
         var main = package.MainDocumentPart
@@ -60,7 +77,7 @@ internal static class DocxReader
         }
 
         var context = new Context(main, resolver, numbering, warnings, ct);
-        var blocks = ReadBlocks(body, context);
+        var blocks = ReadBlocks(body, context, depth: 0);
 
         if (blocks.Count == 0)
         {
@@ -71,7 +88,7 @@ internal static class DocxReader
         PageFacts.CollectFonts(blocks, fonts);
 
         return new ReadResult(
-            new SpDocument(blocks, ReadMeta(package), ReadPage(body), fonts),
+            new SpDocument(blocks, ReadMeta(package), ReadPage(body, warnings), fonts),
             warnings)
         {
             EmbeddedFonts = ReadEmbeddedFonts(main, warnings),
@@ -183,15 +200,17 @@ internal static class DocxReader
 
             using var stream = part.GetStream(FileMode.Open, FileAccess.Read);
 
-            if (stream.CanSeek)
-            {
-                Limits.CheckDecodedFontSize(stream.Length);
-            }
+            // Counted while reading rather than asked for up front. This used
+            // to be behind `if (stream.CanSeek)`, and an OpenXML part stream
+            // reports CanSeek false every time - proved by harness, even when
+            // the package came from a seekable FileStream - so the only size
+            // check on an embedded font in a .docx never ran at all.
+            var raw = Limits.ReadAtMost(
+                stream,
+                Limits.MaxDecodedFontBytes,
+                $"an embedded face of {family}");
 
-            using var buffer = new MemoryStream();
-            stream.CopyTo(buffer);
-
-            var bytes = DocxFontEmbedder.Deobfuscate(buffer.ToArray(), key);
+            var bytes = DocxFontEmbedder.Deobfuscate(raw, key);
 
             if (!LooksLikeAFont(bytes))
             {
@@ -207,7 +226,7 @@ internal static class DocxReader
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException
                                       or ArgumentException or KeyNotFoundException
-                                      or FileTooLargeException)
+                                      or ContentRefusedException)
         {
             warnings.Add($"an embedded face of {family} could not be read: {ex.Message}");
 
@@ -234,8 +253,36 @@ internal static class DocxReader
     /// Reads the body's children in order, so paragraphs and tables stay in
     /// sequence (Section 7.2).
     /// </summary>
-    private static List<Block> ReadBlocks(OpenXmlElement parent, Context context)
+    /// <summary>
+    /// Refuses a document whose elements nest deeper than
+    /// <see cref="Limits.MaxBlockDepth"/>.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Limits.CheckDepth"/> runs where a file becomes IR, so it
+    /// guards every walker downstream of this reader and cannot guard the
+    /// reader itself. This walk recurses on the document's own nesting -
+    /// a table in a cell, and <c>w:hyperlink</c>, a field or
+    /// <c>w:sdtContent</c> inside each other - so a crafted .docx overflowed
+    /// the stack before any IR existed, which is not survivable: a
+    /// StackOverflowException cannot be caught, so the crash handlers and the
+    /// recovery snapshot never run. The same gap, and the same fix, as
+    /// <c>OdtReader.CheckNesting</c>; the limit is shared so the two readers
+    /// and the IR check cannot disagree about one document.
+    /// </remarks>
+    private static void CheckNesting(int depth)
     {
+        if (depth > Limits.MaxBlockDepth)
+        {
+            throw new DocumentTooDeepException(
+                $"This .docx nests its elements more than {Limits.MaxBlockDepth} deep, "
+                + "which is past what can be opened safely.");
+        }
+    }
+
+    private static List<Block> ReadBlocks(OpenXmlElement parent, Context context, int depth)
+    {
+        CheckNesting(depth);
+
         var blocks = new List<Block>();
 
         foreach (var element in parent.ChildElements)
@@ -245,7 +292,7 @@ internal static class DocxReader
             switch (element)
             {
                 case WpParagraph paragraph:
-                    if (ReadParagraph(paragraph, context) is { } read)
+                    if (ReadParagraph(paragraph, context, depth + 1) is { } read)
                     {
                         blocks.Add(read);
                     }
@@ -253,7 +300,7 @@ internal static class DocxReader
                     break;
 
                 case WpTable table:
-                    blocks.Add(ReadTable(table, context));
+                    blocks.Add(ReadTable(table, context, depth + 1));
                     break;
 
                 case SdtBlock structured:
@@ -261,7 +308,7 @@ internal static class DocxReader
                     // level down, and the control itself has no IR meaning.
                     if (structured.Descendants<SdtContentBlock>().FirstOrDefault() is { } content)
                     {
-                        blocks.AddRange(ReadBlocks(content, context));
+                        blocks.AddRange(ReadBlocks(content, context, depth + 1));
                     }
 
                     break;
@@ -271,8 +318,10 @@ internal static class DocxReader
         return blocks;
     }
 
-    private static Block? ReadParagraph(WpParagraph paragraph, Context context)
+    private static Block? ReadParagraph(WpParagraph paragraph, Context context, int depth)
     {
+        CheckNesting(depth);
+
         var properties = paragraph.ParagraphProperties;
         var styleId = properties?.ParagraphStyleId?.Val?.Value;
         var effective = context.Styles.EffectiveFor(styleId);
@@ -284,7 +333,7 @@ internal static class DocxReader
             return new HorizontalRule();
         }
 
-        var inlines = ReadInlines(paragraph, effective, context);
+        var inlines = ReadInlines(paragraph, effective, context, depth + 1);
 
         var list = properties?.NumberingProperties is { } numberingProperties
             ? context.Numbering.For(numberingProperties, context.Styles, styleId)
@@ -351,8 +400,11 @@ internal static class DocxReader
         OpenXmlElement parent,
         StyleResolver.Effective paragraphStyle,
         Context context,
+        int depth,
         string? link = null)
     {
+        CheckNesting(depth);
+
         var inlines = new List<Model.Inline>();
 
         foreach (var element in parent.ChildElements)
@@ -366,18 +418,18 @@ internal static class DocxReader
                 case Hyperlink hyperlink:
                 {
                     var target = TargetOf(hyperlink, context.Main);
-                    inlines.AddRange(ReadInlines(hyperlink, paragraphStyle, context, target));
+                    inlines.AddRange(ReadInlines(hyperlink, paragraphStyle, context, depth + 1, target));
                     break;
                 }
 
                 case SimpleField field:
-                    inlines.AddRange(ReadInlines(field, paragraphStyle, context, link));
+                    inlines.AddRange(ReadInlines(field, paragraphStyle, context, depth + 1, link));
                     break;
 
                 case SdtRun structured:
                     if (structured.Descendants<SdtContentRun>().FirstOrDefault() is { } content)
                     {
-                        inlines.AddRange(ReadInlines(content, paragraphStyle, context, link));
+                        inlines.AddRange(ReadInlines(content, paragraphStyle, context, depth + 1, link));
                     }
 
                     break;
@@ -458,12 +510,13 @@ internal static class DocxReader
         try
         {
             using var stream = part.GetStream();
-            using var buffer = new MemoryStream();
 
-            stream.CopyTo(buffer);
-            bytes = buffer.ToArray();
+            // Bounded on the bytes that arrive. An OpenXML part stream reports
+            // CanSeek false and its Length is not to be trusted either, so the
+            // count has to be kept while reading rather than checked up front.
+            bytes = Limits.ReadAtMost(stream, Limits.MaxImageBytes, "an image inside the document");
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ContentRefusedException)
         {
             Warn(context, "An image inside the file could not be read.");
             return null;
@@ -477,9 +530,19 @@ internal static class DocxReader
             .Descendants<DocumentFormat.OpenXml.Drawing.Wordprocessing.DocProperties>()
             .FirstOrDefault();
 
+        // The bytes decide the type. The part's declared ContentType is the
+        // document's own claim about itself, and an empty one defaulted to
+        // image/png - the same gap as the ODT reader's (IA-108).
+        if (ImageBytes.MimeOf(bytes) is not { } mime)
+        {
+            context.Warnings.Add("Something in this file that claimed to be a picture was not one.");
+
+            return null;
+        }
+
         return new ImageRun(
             bytes,
-            MimeOf(part),
+            mime,
             extent?.Cx is { } cx ? Units.EmuToPoints(cx) : 0,
             extent?.Cy is { } cy ? Units.EmuToPoints(cy) : 0,
             properties?.Description?.Value ?? "");
@@ -511,8 +574,10 @@ internal static class DocxReader
         return hyperlink.Anchor?.Value is { } anchor ? "#" + anchor : null;
     }
 
-    private static IrTable ReadTable(WpTable table, Context context)
+    private static IrTable ReadTable(WpTable table, Context context, int depth)
     {
+        CheckNesting(depth);
+
         var rows = new List<IReadOnlyList<Cell>>();
         var borders = HasBorders(table.GetFirstChild<TableProperties>()?.TableBorders);
 
@@ -536,7 +601,7 @@ internal static class DocxReader
                 }
 
                 cells.Add(new Cell(
-                    ReadBlocks(cell, context),
+                    ReadBlocks(cell, context, depth + 1),
                     properties?.GridSpan?.Val?.Value ?? 1,
                     merge is null ? 1 : CountMergedRows(table, row, cells.Count),
                     ShadingOf(properties?.Shading)));
@@ -622,7 +687,7 @@ internal static class DocxReader
     }
 
     /// <summary>Page setup from the last section properties (Section 7.2).</summary>
-    private static PageSetup ReadPage(Body body)
+    private static PageSetup ReadPage(Body body, List<string> warnings)
     {
         var section = body.Elements<SectionProperties>().LastOrDefault();
 
@@ -643,8 +708,15 @@ internal static class DocxReader
         var shortSide = Math.Min(widthPt, heightPt);
         var longSide = Math.Max(widthPt, heightPt);
 
+        var paper = PageFacts.PaperFor(shortSide, longSide, out var recognised);
+
+        if (!recognised)
+        {
+            warnings.Add(PageFacts.UnknownPaperWarning(shortSide, longSide));
+        }
+
         return new PageSetup(
-            PageFacts.PaperFor(shortSide, longSide),
+            paper,
             landscape,
             margin?.Top is { } top ? Units.TwipsToPoints(top.Value) : 72,
             margin?.Bottom is { } bottom ? Units.TwipsToPoints(bottom.Value) : 72,

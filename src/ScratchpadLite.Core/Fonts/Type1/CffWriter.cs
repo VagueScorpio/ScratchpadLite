@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Buffers.Binary;
 using System.Text;
 
@@ -111,11 +112,26 @@ public static class CffWriter
             charsetSids[i - 1] = strings.IdFor(glyphs[i].Name);
         }
 
-        var topDict = BuildTopDict(info, strings, out var charsetSlot, out var charStringsSlot, out var privateSlot);
+        // The private dictionary is built once and its length handed to the
+        // Top DICT, which used to build a second copy just to measure it
+        // (IA-125). That also coupled correctness to determinism: if the
+        // builder ever became order-dependent, the declared size and the
+        // written dictionary would disagree and the font would be invalid with
+        // nothing to point at.
         var privateDict = BuildPrivateDict(info);
+        var topDict = BuildTopDict(
+            info, strings, privateDict.Length,
+            out var charsetSlot, out var charStringsSlot, out var privateSlot);
 
-        var nameIndex = BuildIndex([Encoding.ASCII.GetBytes(info.FontName)]);
-        var stringIndex = BuildIndex(strings.Added.Select(Encoding.ASCII.GetBytes).ToArray());
+        // Encoded so that two names that differ stay different. These came out
+        // of the private dictionary as Latin-1, and Encoding.ASCII.GetBytes
+        // replaces every byte above 0x7F with '?' - so two glyph names
+        // differing only in a high byte became the same charset string, and a
+        // font named with an accent got a mangled PostScript name (IA-124).
+        // Nothing checked for the characters a PostScript name may not contain
+        // either.
+        var nameIndex = BuildIndex([PostScriptName(info.FontName)]);
+        var stringIndex = BuildIndex(strings.Added.Select(PostScriptName).ToArray());
         var globalSubrIndex = BuildIndex([]);
         var charset = BuildCharset(charsetSids);
         var charStringsIndex = BuildIndex(glyphs.Select(g => g.CharString).ToArray());
@@ -160,6 +176,7 @@ public static class CffWriter
     private static byte[] BuildTopDict(
         Info info,
         StringTable strings,
+        int privateDictSize,
         out int charsetSlot,
         out int charStringsSlot,
         out int privateSlot)
@@ -196,7 +213,12 @@ public static class CffWriter
 
         if (info.ItalicAngle != 0)
         {
-            AddOperand(dict, (int)Math.Round(info.ItalicAngle));
+            // AddReal, so the fraction survives (IA-060). This rounded to a
+            // whole degree while SfntTables writes the same angle into `post`
+            // as 16.16 fixed point - so a font at -9.5 degrees reported -10
+            // here and -9.5 there, two different answers about one font in one
+            // file this program wrote.
+            AddReal(dict, info.ItalicAngle);
             dict.Add(12);
             dict.Add(OpItalicAngle);
         }
@@ -228,7 +250,7 @@ public static class CffWriter
 
         // Private takes two operands - size then offset - and only the offset
         // needs patching.
-        AddOperand(dict, PrivateDictSize(info));
+        AddOperand(dict, privateDictSize);
         privateSlot = ReserveOffset(dict, OpPrivate);
 
         return dict.ToArray();
@@ -290,8 +312,6 @@ public static class CffWriter
         return dict.ToArray();
     }
 
-    private static int PrivateDictSize(Info info) => BuildPrivateDict(info).Length;
-
     /// <summary>
     /// A delta-encoded array, which is how CFF stores the alignment zones:
     /// the first value, then the difference to each one after it.
@@ -344,15 +364,27 @@ public static class CffWriter
     }
 
     /// <summary>
-    /// A real number, in CFF's nibble-coded decimal form.
+    /// A real number, in CFF's nibble-coded decimal form (CFF specification
+    /// Table 5).
     /// </summary>
+    /// <remarks>
+    /// The exponent sign is part of the exponent nibble, not a nibble of its
+    /// own: 0xB is "E" and 0xC is "E-". This used to emit 0xB for the E and
+    /// then 0xC for the minus that followed it, so any value needing a
+    /// negative exponent - which is every FontMatrix entry for a font with
+    /// unitsPerEm above 10,000, since 1/unitsPerEm formats as 1E-05 - was
+    /// written with two exponent markers and no conforming parser could read it
+    /// back. Hence the look-ahead.
+    /// </remarks>
     private static void AddReal(List<byte> dict, double value)
     {
         var text = value.ToString("G8", System.Globalization.CultureInfo.InvariantCulture);
         var nibbles = new List<byte>(text.Length + 2);
 
-        foreach (var c in text)
+        for (var i = 0; i < text.Length; i++)
         {
+            var c = text[i];
+
             switch (c)
             {
                 case >= '0' and <= '9':
@@ -362,10 +394,27 @@ public static class CffWriter
                     nibbles.Add(0xA);
                     break;
                 case 'E' or 'e':
-                    nibbles.Add(0xB);
+                    // The sign immediately after the E belongs to this nibble.
+                    if (i + 1 < text.Length && text[i + 1] == '-')
+                    {
+                        nibbles.Add(0xC);               // E-
+                        i++;
+                    }
+                    else
+                    {
+                        nibbles.Add(0xB);               // E
+
+                        if (i + 1 < text.Length && text[i + 1] == '+')
+                        {
+                            i++;                        // CFF has no E+
+                        }
+                    }
+
                     break;
                 case '-':
-                    nibbles.Add(nibbles.Count == 0 ? (byte)0xE : (byte)0xC);
+                    // Only reached for the mantissa's own sign now, which is
+                    // 0xE and can only be the first nibble.
+                    nibbles.Add(0xE);
                     break;
                 case '+':
                     break;
@@ -392,6 +441,39 @@ public static class CffWriter
     /// <summary>
     /// A CFF INDEX: a count, an offset size, count+1 offsets, then the data.
     /// </summary>
+    /// <summary>
+    /// A name as a CFF string: printable ASCII only, with everything a
+    /// PostScript name may not hold escaped rather than replaced.
+    /// </summary>
+    /// <remarks>
+    /// A PostScript name cannot contain whitespace, a control character, or any
+    /// of <c>( ) &lt; &gt; [ ] { } / %</c>, and a CFF string is conventionally
+    /// ASCII. Each offending byte becomes <c>_xx_</c>, which keeps two
+    /// different names different - the point of the exercise, since the string
+    /// table dedupes on the ORIGINAL name and a collision would only appear
+    /// after encoding, where nothing was looking (IA-124).
+    /// </remarks>
+    private static byte[] PostScriptName(string name)
+    {
+        var encoded = new StringBuilder(name.Length + 8);
+
+        foreach (var c in name)
+        {
+            if (c is >= '!' and <= '~' && !"()<>[]{}/%_".Contains(c, StringComparison.Ordinal))
+            {
+                encoded.Append(c);
+            }
+            else
+            {
+                encoded.Append('_')
+                    .Append(((int)c).ToString("x2", CultureInfo.InvariantCulture))
+                    .Append('_');
+            }
+        }
+
+        return Encoding.ASCII.GetBytes(encoded.ToString());
+    }
+
     private static byte[] BuildIndex(IReadOnlyList<byte[]> items)
     {
         if (items.Count == 0)
@@ -419,6 +501,18 @@ public static class CffWriter
         };
 
         using var index = new MemoryStream();
+
+        // A CFF INDEX counts its items in two bytes, so this is a hard format
+        // ceiling rather than a policy. The cast used to be unchecked: past
+        // 65,535 the count wrapped and the result was a structurally valid CFF
+        // describing the wrong font, with no exception anywhere. Silence is the
+        // worst of the available failures here, so it is refused instead.
+        if (items.Count > ushort.MaxValue)
+        {
+            throw new InvalidDataException(
+                $"this font has {items.Count} entries in one CFF INDEX, over the {ushort.MaxValue} "
+                + "the format can express");
+        }
 
         Span<byte> count = stackalloc byte[2];
         BinaryPrimitives.WriteUInt16BigEndian(count, (ushort)items.Count);
@@ -496,7 +590,17 @@ public static class CffWriter
                 return existing;
             }
 
-            var id = (ushort)(StandardStringCount + Added.Count);
+            // A SID is two bytes. Wrapping here would quietly alias this glyph
+            // name onto a standard string and rename a glyph.
+            var next = StandardStringCount + Added.Count;
+
+            if (next > ushort.MaxValue)
+            {
+                throw new InvalidDataException(
+                    $"this font needs more than {ushort.MaxValue} CFF string identifiers");
+            }
+
+            var id = (ushort)next;
             Added.Add(name);
             _ids[name] = id;
 

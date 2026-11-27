@@ -56,6 +56,58 @@ public class FontEmbeddingSaveTests : IDisposable
 
     // --------------------------------------------------------- for save ----
 
+    /// <summary>
+    /// A family is matched without regard to case (audit IA-160).
+    /// </summary>
+    /// <remarks>
+    /// Two things made this invisible. Production builds a document's FontsUsed
+    /// as a plain <c>HashSet&lt;string&gt;</c>, which is case-sensitive, while
+    /// the <c>Using</c> helper in this file builds a case-insensitive one - so
+    /// no existing test could reach the defect. And the comparison in ForSave
+    /// was case-sensitive while the <c>Left</c> filter three lines below it was
+    /// not. A run asking for "calibri" therefore did not match a carried face
+    /// recorded as "Calibri", and the font silently failed to travel with the
+    /// document, which is the one thing embedding is for.
+    /// </remarks>
+    [Fact]
+    public void AFamilyIsMatchedWhateverItsCase()
+    {
+        var carried = new[] { new EmbeddedFont("Nimbus Roman", FontFace.Regular, Font()) };
+
+        // A case-SENSITIVE set, as the readers really build it, and a
+        // different spelling of the same family.
+        var used = new HashSet<string>(["nimbus roman"]);
+
+        var plan = FontEmbedding.ForSave(
+            carried, used, addFromFontFolder: false, IndexOf(), _ => null);
+
+        Assert.Single(plan.Fonts);
+        Assert.Equal("Nimbus Roman", plan.Fonts[0].Family);
+    }
+
+    [Fact]
+    public void TheSameFamilyInTwoSpellingsIsEmbeddedOnce()
+    {
+        var carried = new[]
+        {
+            new EmbeddedFont("Nimbus Roman", FontFace.Regular, Font()),
+            new EmbeddedFont("NIMBUS ROMAN", FontFace.Regular, Font(seed: 9)),
+        };
+
+        // Both spellings are in the used set, so the family check cannot be
+        // what filters the second one out - only the duplicate guard can.
+        // Without that, the same family is embedded twice and the document
+        // carries two copies of the same face.
+        var plan = FontEmbedding.ForSave(
+            carried,
+            Using("Nimbus Roman", "NIMBUS ROMAN"),
+            addFromFontFolder: false,
+            IndexOf(),
+            _ => null);
+
+        Assert.Single(plan.Fonts);
+    }
+
     [Fact]
     public void WithTheSettingOffADocumentKeepsTheFontsItArrivedWith()
     {

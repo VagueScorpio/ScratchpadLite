@@ -106,19 +106,28 @@ internal sealed class StyleTable
                 Family = Same(family, sheet.FamilyFor(sheetStyle)) ? null : family,
                 SizePt = size is { } actual && Math.Abs(actual - sheetStyle.SizePt) < 0.01 ? null : size,
 
-                // Bold and italic have to be subtracted the same way, and this
-                // is easy to miss because they are not nullable in the IR. An
-                // ODT style chain is flattened before it gets here, so a
-                // paragraph of Heading 3 arrives already bold: keeping that
-                // would turn the style's own weight into direct formatting on
-                // every run, and the next save would write it out as both.
+                // Bold and italic are subtracted the same way. An ODT style
+                // chain is flattened before it gets here, so a paragraph of
+                // Heading 3 arrives already bold: keeping that would turn the
+                // style's own weight into direct formatting on every run, and
+                // the next save would write it out as both.
                 //
-                // The cost is that a run deliberately set to normal weight
-                // inside a bold style cannot be told from one that simply
-                // inherits, so it comes back bold. The IR has no third value
-                // to say otherwise, and .docx has the same limitation.
-                Bold = (Bold ?? inherited.Bold) && !sheetStyle.Bold,
-                Italic = (Italic ?? inherited.Italic) && !sheetStyle.Italic,
+                // This used to be `&& !sheetStyle.Bold`, with a note that the
+                // cost was a run deliberately set to normal weight inside a
+                // bold style coming back bold, because "the IR has no third
+                // value to say otherwise". It has one now (IA-189), so the
+                // note is gone and so is the cost - and so is the worse half
+                // nobody had noticed: the false this wrote for every heading
+                // run reached the bridge as an explicit Normal, which opened
+                // the heading with its text not bold.
+                // The fallback is the sheet style's own weight, not false. A
+                // style that says nothing and an inherited set that says
+                // nothing both mean "inherit", and defaulting that to false
+                // would turn it into a denial - which is the whole defect
+                // this is here to fix.
+                Bold = CharStyle.Differs((Bold ?? inherited.Bold) ?? sheetStyle.Bold, sheetStyle.Bold),
+                Italic = CharStyle.Differs(
+                    (Italic ?? inherited.Italic) ?? sheetStyle.Italic, sheetStyle.Italic),
                 Underline = Underline ?? inherited.Underline,
                 Strike = Strike ?? inherited.Strike,
                 Vertical = Vertical ?? inherited.Vertical,
@@ -153,13 +162,13 @@ internal sealed class StyleTable
         }
     }
 
-    internal static StyleTable From(ZipArchive zip, StyleSheet sheet)
+    internal static StyleTable From(OdtParts parts, StyleSheet sheet)
     {
         var table = new StyleTable(sheet);
 
         foreach (var part in new[] { "styles.xml", "content.xml" })
         {
-            var document = Load(zip, part);
+            var document = parts.Get(part);
 
             if (document?.Root is null)
             {
@@ -178,7 +187,15 @@ internal sealed class StyleTable
                 {
                     if (style.Attribute(OdtXml.Style + "name")?.Value is { } name)
                     {
-                        table._definitions[name] = style;
+                        // TryAdd, not an indexer: styles.xml is loaded first
+                        // and content.xml second, so an automatic style in
+                        // content.xml named Standard or Heading_20_1 used to
+                        // replace the real named style for the whole
+                        // document, and every paragraph referring to that
+                        // name lost the design it carried (IA-183). Not
+                        // something a sane writer produces; one line of XML
+                        // to reach deliberately.
+                        table._definitions.TryAdd(name, style);
                     }
                 }
 
@@ -189,7 +206,12 @@ internal sealed class StyleTable
                         var numbered = list.Elements()
                             .FirstOrDefault(e => e.Name == OdtXml.Text + "list-level-style-number");
 
-                        table._listKinds[name] = numbered is null ? ListKind.Bullet : ListKind.Number;
+                        // First definition wins, as above (IA-183).
+                        if (!table._listKinds.TryAdd(
+                                name, numbered is null ? ListKind.Bullet : ListKind.Number))
+                        {
+                            continue;
+                        }
 
                         if (numbered is not null)
                         {
@@ -207,20 +229,9 @@ internal sealed class StyleTable
         return table;
     }
 
-    private static XDocument? Load(ZipArchive zip, string path)
-    {
-        var entry = zip.GetEntry(path);
-
-        if (entry is null)
-        {
-            return null;
-        }
-
-        using var stream = entry.Open();
-        using var reader = XmlReader.Create(stream, Limits.SafeXml());
-
-        return XDocument.Load(reader);
-    }
+    // The private Load that used to sit here was byte-identical to OdtReader's,
+    // and between them they inflated styles.xml three times per open. Both are
+    // now OdtParts.Get (IA-106).
 
     /// <summary>What a style name resolves to, following its parents.</summary>
     internal Resolved Resolve(string? name)
@@ -292,9 +303,18 @@ internal sealed class StyleTable
                 // "none" and a zero width both mean no border; anything else
                 // is one. A file from another program may say it four times,
                 // once per side, and any one of them showing is enough.
+                // All four sides. It used to test fo:border, -left and
+                // -top only, so a table whose cells carry just
+                // fo:border-bottom - a common header underline, and what
+                // LibreOffice writes for some table designs - read as
+                // borderless, and ForCell then wrote fo:border="none" on
+                // the next save: the borders were not merely mis-read,
+                // they were erased (IA-180).
                 CellBordered = Bordered(border)
                                || Bordered(cell.Attribute(OdtXml.Fo + "border-left")?.Value)
                                || Bordered(cell.Attribute(OdtXml.Fo + "border-top")?.Value)
+                               || Bordered(cell.Attribute(OdtXml.Fo + "border-right")?.Value)
+                               || Bordered(cell.Attribute(OdtXml.Fo + "border-bottom")?.Value)
                                || result.CellBordered,
             };
         }
@@ -322,7 +342,12 @@ internal sealed class StyleTable
             result = result with { Family = family.Trim('\'', '"') };
         }
 
-        if (OdtXml.ToPoints(text.Attribute(OdtXml.Fo + "font-size")?.Value) is { } size)
+        // Relative against the size inherited so far, because fo:font-size
+        //="115%" is what LibreOffice writes for its own headings and it was
+        // being dropped (IA-182).
+        if (OdtXml.ToPointsRelative(
+                text.Attribute(OdtXml.Fo + "font-size")?.Value,
+                result.SizePt ?? 0) is { } size)
         {
             result = result with { SizePt = size };
         }
@@ -336,7 +361,12 @@ internal sealed class StyleTable
         {
             result = result with
             {
-                Italic = fontStyle is "italic" or "oblique",
+                // Without case, like the five sibling comparisons on this
+                // same element. fo:font-style="Italic" read as not italic -
+                // and because the attribute was present, it also overrode
+                // an italic inherited from the parent style (IA-102).
+                Italic = fontStyle.Equals("italic", StringComparison.OrdinalIgnoreCase)
+                         || fontStyle.Equals("oblique", StringComparison.OrdinalIgnoreCase),
             };
         }
 
@@ -453,26 +483,66 @@ internal sealed class StyleTable
             };
         }
 
+        // Assigned only when this style says something about a border, like
+        // every other property in this method. It used to be recomputed and
+        // assigned unconditionally, so a child style carrying any
+        // paragraph-properties at all reset its parent's rule-ness to false -
+        // and a horizontal rule defined on a parent style and used through a
+        // child came back as a blank paragraph, which is the regression
+        // OdtReader's own comment says was fixed once already. Left and right
+        // are excluded too: bordered bottom AND left is not a rule (IA-103).
         var bottom = paragraph.Attribute(OdtXml.Fo + "border-bottom")?.Value;
-        var all = paragraph.Attribute(OdtXml.Fo + "border")?.Value;
+        var sides = new[] { "border", "border-top", "border-left", "border-right" };
 
-        result = result with
+        if (bottom is not null || sides.Any(s => paragraph.Attribute(OdtXml.Fo + s) is not null))
         {
-            BorderBottomOnly = bottom is { Length: > 0 }
-                               && !bottom.Equals("none", StringComparison.OrdinalIgnoreCase)
-                               && all is null
-                               && paragraph.Attribute(OdtXml.Fo + "border-top") is null,
-        };
+            result = result with
+            {
+                BorderBottomOnly = Bordered(bottom)
+                                   && sides.All(s => !Bordered(
+                                       paragraph.Attribute(OdtXml.Fo + s)?.Value)),
+            };
+        }
 
         return result;
     }
 
-    private static bool Bordered(string? border) =>
-        border is { Length: > 0 }
-        && !border.Equals("none", StringComparison.OrdinalIgnoreCase)
-        && !border.StartsWith("0 ", StringComparison.Ordinal)
-        && !border.StartsWith("0pt", StringComparison.OrdinalIgnoreCase)
-        && !border.StartsWith("0in", StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// Whether a border shorthand describes a border that would be drawn.
+    /// </summary>
+    /// <remarks>
+    /// The width token goes through <see cref="OdtXml.ToPoints"/>, which this
+    /// file already has for exactly this. The old test was three StartsWith
+    /// calls standing in for a width parse - it rejected "none", "0 ", "0pt"
+    /// and "0in", and called 0cm, 0mm, 0px, 0.0pt and 0.000in borders, so a
+    /// cell styled fo:border="0cm solid #000000" gained visible borders on the
+    /// next save (IA-100).
+    /// </remarks>
+    private static bool Bordered(string? border)
+    {
+        if (border is not { Length: > 0 }
+            || border.Equals("none", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // ODF's shorthand is "width style colour", in that order. A value with
+        // no width token at all - just "solid" - still means a border, drawn
+        // at the reader's default.
+        var width = border.Split(
+            [' ', '\t'],
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .FirstOrDefault();
+
+        if (width is null)
+        {
+            return false;
+        }
+
+        var points = OdtXml.ToPoints(width);
+
+        return points is null || points > 0;
+    }
 
     private static bool IsBold(string weight)
     {
@@ -482,7 +552,12 @@ internal sealed class StyleTable
         }
 
         // ODT also allows a numeric weight, the way CSS does.
-        return int.TryParse(weight, out var value) && value >= 600;
+        return int.TryParse(
+                   weight,
+                   System.Globalization.NumberStyles.Integer,
+                   System.Globalization.CultureInfo.InvariantCulture,
+                   out var value)
+               && value >= 600;
     }
 
     private static UnderlineKind UnderlineFor(string style, string? type)

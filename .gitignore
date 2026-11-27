@@ -30,3 +30,10 @@ tests/Fixtures/Docs/*
 # session finds it without being told, but NOT committed: the repo is public
 # and publishing the spec is the user's call, not a side effect of git add -A.
 docs/*Blueprint*.md
+
+# The audit's pre-fix copies of the files it changed. The report, the per-batch
+# findings and the coverage ledger ARE committed - they are the record. These
+# 57 copies are not: git already holds every one of them, byte-identical, at
+# 2c9fd64, so committing them to a public repo would publish the same source
+# twice under a second name.
+audit/backup/

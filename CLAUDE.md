@@ -47,8 +47,38 @@ ten phases; a session that finds one inconvenient has misread something.
   resolver, size and traversal limits on every archive entry, web image
   references never fetched, link schemes beyond http/https/mailto shown in full
   and confirmed first.
+- **One depth limit, shared.** `Limits.MaxBlockDepth` caps nesting in the ODT
+  and DOCX readers, in `Limits.CheckDepth` at the IR boundary, and in both
+  directions of the bridge. Do not give any of them a number of its own: a
+  document one layer accepts must not be able to kill another, and the layer
+  that dies is not always the one that read the file. The audit found this gap
+  twice, in opposite directions (`IA-002`, `IA-192`), and the reason the limit
+  has to be as low as 100 is that **WPF cannot hold a deeply nested
+  `FlowDocument` at all** — adding a 20,000-level table to one dies inside
+  `BroadcastEventHelper.IsParentLoaded`, measured at 8,718 frames, before any
+  of this program's own code runs.
 - **If the blueprint is wrong** for current .NET or package versions, say so
   and propose the alternative. Do not quietly work around it.
+
+## `CharStyle.Bold` and `CharStyle.Italic` are `bool?` on purpose
+
+`null` means **inherit from the paragraph style**, the way `Family` and
+`SizePt` have always meant it. Do not make them `bool` again for tidiness, and
+do not read them as `style.Bold == true` where the effective value is what is
+wanted — `BoldOver(paragraphStyle.Bold)` is there for that.
+
+They were `bool` until v1.12's third pass, and the whole IR rests on a run
+carrying only what *differs* from its paragraph style, so one `false` had to
+stand for two different statements. Three comments in the code had already
+recorded the cost rather than fixing it. The consequence nobody had noticed was
+on the **read** path: a reader that resolved the style's weight onto the run and
+then subtracted it again wrote `false`, the bridge applied that as an explicit
+`FontWeights.Normal`, and **a Markdown or ODT heading opened with its text not
+bold**. `AMarkdownHeadingOpensWithItsTextBold` is the regression test and quotes
+the measurement.
+
+Producers go through `CharStyle.Differs(effective, fromStyle)` — one rule in one
+place, because the four of them previously had four.
 
 ## When to bump the version
 
@@ -99,7 +129,7 @@ test-only packages grouped into separate pull requests.
 ## Building and testing
 
 ```powershell
-dotnet test ScratchpadLite.slnx        # 987 locally: 456 Core + 531 App
+dotnet test ScratchpadLite.slnx        # 1166 locally: 583 Core + 583 App
 ./build/build.ps1                      # publish, measure startup, both zips
 ./build/build.ps1 -SkipTests           # publish only
 ```
@@ -107,12 +137,36 @@ dotnet test ScratchpadLite.slnx        # 987 locally: 456 Core + 531 App
 `build.ps1` prints what every phase gate reports: test counts, warm startup
 median and spread, idle memory, `.exe` size, both zip sizes and their SHA-256s.
 
-**A test never asserts something about the machine it runs on.** Twelve
-fixture-dependent font tests step aside on a clean clone, which is why CI shows
-444 Core rather than 456. Resolving a system font *by name* needs the Windows
-font cache service, which a bare runner lacks; loading one from a file URI does
-not. A test that cannot get what it needs returns early with a comment saying
-why — it does not fail. `1cf8a3d` is there because one test forgot this.
+**A test never asserts something about the machine it runs on.** Resolving a
+system font *by name* needs the Windows font cache service, which a bare runner
+lacks; loading one from a file URI does not. A test that cannot get what it
+needs returns early with a comment saying why — it does not fail. `1cf8a3d` is
+there because one test forgot this.
+
+**Two different things both get called "stepping aside", and they are worth
+keeping apart.** Measured on 2026-11-19 by moving the fixture folder away, and
+re-measured the same way after the second audit pass (2026-11-26) and the third
+(2026-11-27). The re-measurement needs `--no-build`: `dotnet test` builds first,
+which copies the fixtures straight back and gives the same number either way.
+
+- **Twelve `[Theory]` cases disappear** when the font fixtures are absent,
+  because their data source yields nothing. These are the only ones that change
+  the total: **583 Core with fixtures, 571 without.** CI, which has no fixtures,
+  sees the lower number.
+- **About twenty more test methods run and return early**, and still report as
+  passed. They do not move the count at all, so no total will ever reveal them.
+
+The audit's IA-057 read the second group as evidence the documented "twelve" was
+wrong. It was not — the two figures measure different things. Do not "correct"
+the twelve without re-measuring, and if you add a fixture-dependent theory,
+update the pair of numbers above rather than only one.
+
+**The suite redirects its own paths.** A module initializer in each test project
+(`TestPaths.cs`) points `AppPaths` at a temp folder and pins the culture to
+invariant, so `dotnet test` cannot touch your real `data/`, `fonts/` or font
+cache, and cannot fail because your machine uses a comma for decimals. Culture
+behaviour is therefore tested on purpose, in `CultureTests`, rather than by
+accident of who runs the suite.
 
 ## Releasing
 

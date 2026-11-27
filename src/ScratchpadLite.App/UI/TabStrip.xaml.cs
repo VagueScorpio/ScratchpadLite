@@ -30,7 +30,16 @@ public partial class TabStrip : UserControl
     private int _pressedIndex = -1;
     private bool _dragging;
 
-    public TabStrip() => InitializeComponent();
+    public TabStrip()
+    {
+        InitializeComponent();
+
+        // Subscribed once, on the panel that survives a rebuild and that the
+        // drag captures the mouse on (IA-232).
+        Headers.MouseMove += OnHeaderMoved;
+        Headers.MouseLeftButtonUp += OnHeaderReleased;
+        Headers.LostMouseCapture += (_, _) => Release();
+    }
 
     /// <summary>Raised when a header is clicked.</summary>
     internal event EventHandler<DocumentSession>? Chosen;
@@ -61,9 +70,13 @@ public partial class TabStrip : UserControl
         {
             var header = new Header(session, ReferenceEquals(session, active));
 
+            // Only the press is per-header, because only the press needs to
+            // know which header it was. Move and release are on the strip
+            // (see the constructor): once the mouse is captured there, WPF
+            // routes those to the strip and they never reach its children at
+            // all - so leaving them here would have stopped the drag working
+            // even on the active tab (IA-232).
             header.Root.MouseLeftButtonDown += OnHeaderPressed;
-            header.Root.MouseMove += OnHeaderMoved;
-            header.Root.MouseLeftButtonUp += OnHeaderReleased;
             header.Root.MouseDown += OnHeaderMouseDown;
             header.Close.Click += (_, _) => CloseRequested?.Invoke(this, session);
 
@@ -98,13 +111,24 @@ public partial class TabStrip : UserControl
 
         if (_pressedIndex >= 0)
         {
-            Chosen?.Invoke(this, _headers[_pressedIndex].Session);
+            var session = _headers[_pressedIndex].Session;
 
-            // Captured so a drag that leaves the header still reports where it
-            // goes; without this a reorder only works while the pointer stays
-            // inside the header it started in, which is the one place it cannot
-            // usefully be.
-            ((UIElement)sender).CaptureMouse();
+            // Captured on the strip, and captured before Chosen is raised
+            // (IA-232). Both halves matter. Chosen makes the window activate
+            // the tab, which calls Show synchronously and replaces every
+            // header in the strip - so a capture taken on the header
+            // afterwards was a capture on an element that had just been taken
+            // out of the visual tree, and WPF drops it. Dragging an inactive
+            // tab therefore did nothing, while dragging the active one (where
+            // Chosen changes nothing and no rebuild happens) worked, which is
+            // why it reads as unreliable rather than broken.
+            //
+            // Headers is the panel, not its children, so it survives the
+            // rebuild. Everything after this works from positions in its
+            // coordinates already.
+            Headers.CaptureMouse();
+
+            Chosen?.Invoke(this, session);
         }
     }
 
@@ -134,17 +158,21 @@ public partial class TabStrip : UserControl
             // ends here rather than carrying on against stale headers. One drag
             // moves a tab one place, which is what dragging a short distance
             // means anyway.
-            Release(sender);
+            Release();
         }
     }
 
-    private void OnHeaderReleased(object sender, MouseButtonEventArgs e) => Release(sender);
+    private void OnHeaderReleased(object sender, MouseButtonEventArgs e) => Release();
 
-    private void Release(object sender)
+    /// <summary>
+    /// Ends a press or drag. Releases the strip rather than the header,
+    /// because that is what was captured (IA-232).
+    /// </summary>
+    private void Release()
     {
-        if (sender is UIElement element && element.IsMouseCaptured)
+        if (Headers.IsMouseCaptured)
         {
-            element.ReleaseMouseCapture();
+            Headers.ReleaseMouseCapture();
         }
 
         _pressedIndex = -1;

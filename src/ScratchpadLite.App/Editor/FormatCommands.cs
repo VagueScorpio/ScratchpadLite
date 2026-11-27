@@ -44,8 +44,11 @@ internal static class FormatCommands
     internal static readonly double[] PresetSizesPt =
         [8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72];
 
-    internal const double MinSizePt = 1;
-    internal const double MaxSizePt = 1638;
+    // Taken from the model rather than restated here. These used to be a second
+    // copy of the same two numbers, and the style sheet - the one place a user
+    // can type a size by hand - was not using either of them.
+    internal const double MinSizePt = StyleSheet.MinSizePt;
+    internal const double MaxSizePt = StyleSheet.MaxSizePt;
 
     /// <summary>Super and subscript shrink the text to this share of its size (Section 6.8).</summary>
     internal const double VerticalShrink = 0.65;
@@ -68,23 +71,64 @@ internal static class FormatCommands
 
     internal static void ToggleStrikethrough(RichTextBox rtb)
     {
-        var existing = rtb.Selection.GetPropertyValue(Inline.TextDecorationsProperty)
+        ArgumentNullException.ThrowIfNull(rtb);
+
+        // Whether to add or remove is decided from the selection as a whole,
+        // which is what the toolbar's pressed state shows: if any of it is not
+        // struck through, the command strikes all of it.
+        var whole = rtb.Selection.GetPropertyValue(Inline.TextDecorationsProperty)
             as TextDecorationCollection;
 
-        var hasStrike = existing?.Any(d => d.Location == TextDecorationLocation.Strikethrough) == true;
-        var kept = existing?
-                       .Where(d => d.Location != TextDecorationLocation.Strikethrough)
-                       .ToList()
-                   ?? [];
+        var hasStrike = whole?.Any(d => d.Location == TextDecorationLocation.Strikethrough) == true;
 
-        var result = new TextDecorationCollection(kept);
-        if (!hasStrike)
+        rtb.BeginChange();
+
+        try
         {
-            result.Add(TextDecorations.Strikethrough[0]);
-        }
+            // Applied run by run, each run keeping its OWN other decorations.
+            //
+            // It used to read the decorations once for the whole selection and
+            // apply one collection over all of it. Over a MIXED selection
+            // GetPropertyValue returns UnsetValue, which casts to null here and
+            // was read as "no decorations" - so striking through a selection
+            // that was partly underlined replaced the underline with a
+            // strikethrough and the underline was gone from the lot. Change
+            // Case a few hundred lines down already walks the runs for exactly
+            // this reason; this is the same shape.
+            foreach (var run in RunsIn(rtb.Selection).ToList())
+            {
+                var range = new TextRange(
+                    MaxPointer(run.ContentStart, rtb.Selection.Start),
+                    MinPointer(run.ContentEnd, rtb.Selection.End));
 
-        result.Freeze();
-        rtb.Selection.ApplyPropertyValue(Inline.TextDecorationsProperty, result);
+                if (range.IsEmpty)
+                {
+                    continue;
+                }
+
+                var own = range.GetPropertyValue(Inline.TextDecorationsProperty)
+                    as TextDecorationCollection;
+
+                var kept = own?
+                               .Where(d => d.Location != TextDecorationLocation.Strikethrough)
+                               .ToList()
+                           ?? [];
+
+                var result = new TextDecorationCollection(kept);
+
+                if (!hasStrike)
+                {
+                    result.Add(TextDecorations.Strikethrough[0]);
+                }
+
+                result.Freeze();
+                range.ApplyPropertyValue(Inline.TextDecorationsProperty, result);
+            }
+        }
+        finally
+        {
+            rtb.EndChange();
+        }
     }
 
     /// <summary>
@@ -364,7 +408,10 @@ internal static class FormatCommands
 
     internal static void SetFontSize(RichTextBox rtb, double sizePt)
     {
-        if (sizePt is < MinSizePt or > MaxSizePt)
+        // A positive assertion, not a rejection. Every comparison against NaN
+        // is false, so "is < Min or > Max" let NaN straight through to
+        // ApplyPropertyValue(FontSizeProperty, NaN), which throws (IA-091).
+        if (!(sizePt >= MinSizePt && sizePt <= MaxSizePt))
         {
             return;
         }
@@ -437,6 +484,30 @@ internal static class FormatCommands
             // Walking the runs rather than replacing Selection.Text keeps each
             // run's own formatting: replacing the text wholesale would flatten
             // a part-bold selection to one format.
+            //
+            // But the CASING is computed once, over the whole selection, and
+            // then sliced back out per run. It used to be computed per run, and
+            // a run boundary is a formatting boundary rather than a word
+            // boundary: "**He**llo there" with the first two letters bold is
+            // two runs, so Title Case gave "HeLlo There" - each run
+            // title-cased from its own first character - and Sentence case
+            // started a new capital at every run boundary (IA-146).
+            //
+            // Each run's text is also captured BEFORE any writing starts, and
+            // every replacement is the same length as what it replaces. The
+            // report suggested walking backwards to keep pointers valid; that
+            // was tried and the suite refused it - writing the last range
+            // first let WPF restructure the runs under the earlier ranges, and
+            // a selection came back as its first two characters. Same-length
+            // forward writes leave the following ranges describing the same
+            // characters they always did.
+            // Every range's text is captured up front, because assigning one
+            // range's Text can make a neighbouring range report different text
+            // afterwards - WPF is free to recreate and merge Run elements - so
+            // the lengths have to be the ones measured before any writing
+            // started.
+            var ranges = new List<(TextRange Range, string Text)>();
+
             foreach (var run in RunsIn(rtb.Selection).ToList())
             {
                 var range = new TextRange(
@@ -445,8 +516,35 @@ internal static class FormatCommands
 
                 if (!range.IsEmpty)
                 {
-                    range.Text = Recase(range.Text, mode);
+                    ranges.Add((range, range.Text));
                 }
+            }
+
+            var whole = string.Concat(ranges.Select(r => r.Text));
+            var cased = Recase(whole, mode);
+
+            // A case conversion can change length - the Turkish dotless i, say
+            // - and then the offsets no longer line up. Falling back to per-run
+            // casing is what this did all along, so it is no worse than before
+            // for the rare input that trips it.
+            if (cased.Length != whole.Length)
+            {
+                foreach (var (range, text) in ranges)
+                {
+                    range.Text = Recase(text, mode);
+                }
+
+                return;
+            }
+
+            var at = 0;
+
+            foreach (var (range, text) in ranges)
+            {
+                // Each replacement is the same length as what it replaces, so
+                // the ranges after this one still describe the same characters.
+                range.Text = cased.Substring(at, text.Length);
+                at += text.Length;
             }
         }
         finally
@@ -507,7 +605,8 @@ internal static class FormatCommands
     /// </summary>
     internal static void SetLineSpacing(RichTextBox rtb, double multiple)
     {
-        if (multiple <= 0)
+        // Positive, for the NaN reason in SetFontSize (IA-091).
+        if (!(multiple > 0))
         {
             return;
         }
@@ -674,17 +773,34 @@ internal static class FormatCommands
     }
 
     /// <summary>
-    /// A measurement in points, to two decimal places, with WPF's "auto" read
-    /// as nothing.
+    /// A measurement in points, to two decimal places, keeping WPF's "auto" as
+    /// NaN.
     /// </summary>
     /// <remarks>
     /// A <see cref="Paragraph"/>'s <c>Margin</c> starts as
-    /// <c>Thickness(NaN)</c> - auto - and the flow layout draws auto as no
-    /// margin. Passing that NaN on would put the word "NaN" in the Paragraph
-    /// dialog's boxes, which is how this was found.
+    /// <c>Thickness(NaN)</c>, which is auto. This used to return 0 for that,
+    /// with a comment saying the flow layout draws auto as no margin - and
+    /// that premise is measurably false: three paragraphs with auto margins
+    /// occupy 106.4 DIP, the same three with <c>Margin = Thickness(0)</c>
+    /// occupy 63.8. So the conversion protected the display and corrupted the
+    /// document. Opening Format, Paragraph and pressing OK without changing
+    /// anything wrote an explicit 0 over every selected paragraph's auto
+    /// margin and permanently collapsed the document's spacing.
+    /// <para>
+    /// The NaN is kept here and the dialog renders it as an empty box, which
+    /// <c>Commit</c> already reads back as "leave this alone" - the same way
+    /// line spacing has always handled its own auto.
+    /// </para>
     /// </remarks>
     private static double Round(double dips) =>
-        double.IsNaN(dips) ? 0 : Math.Round(Units.DipsToPoints(dips), 2);
+        double.IsNaN(dips) ? double.NaN : Math.Round(Units.DipsToPoints(dips), 2);
+
+    /// <summary>
+    /// The requested measurement in DIPs, or <paramref name="current"/> when
+    /// nothing was requested.
+    /// </summary>
+    private static double Wanted(double? points, double current) =>
+        points is { } value && !double.IsNaN(value) ? Units.PointsToDips(value) : current;
 
     private static Align? Same(Align? a, Align? b) => a == b ? a : null;
 
@@ -729,13 +845,17 @@ internal static class FormatCommands
 
                 var margin = paragraph.Margin;
 
+                // NaN counts as "not asked for", the same as null. A margin
+                // component the caller did not set must not be replaced by an
+                // explicit value - auto renders as a real gap, so writing 0
+                // over it collapses the paragraph's spacing for good.
                 paragraph.Margin = new Thickness(
-                    wanted.LeftPt is { } left ? Units.PointsToDips(left) : margin.Left,
-                    wanted.BeforePt is { } before ? Units.PointsToDips(before) : margin.Top,
-                    wanted.RightPt is { } right ? Units.PointsToDips(right) : margin.Right,
-                    wanted.AfterPt is { } after ? Units.PointsToDips(after) : margin.Bottom);
+                    Wanted(wanted.LeftPt, margin.Left),
+                    Wanted(wanted.BeforePt, margin.Top),
+                    Wanted(wanted.RightPt, margin.Right),
+                    Wanted(wanted.AfterPt, margin.Bottom));
 
-                if (wanted.FirstLinePt is { } firstLine)
+                if (wanted.FirstLinePt is { } firstLine && !double.IsNaN(firstLine))
                 {
                     paragraph.TextIndent = Units.PointsToDips(firstLine);
                 }
@@ -910,22 +1030,50 @@ internal static class FormatCommands
     // ----------------------------------------------------------- walking ----
 
     /// <summary>Every paragraph the selection touches, including a caret with no selection.</summary>
-    internal static IEnumerable<Paragraph> ParagraphsIn(TextSelection selection)
+    /// <summary>
+    /// Every paragraph the selection touches, in document order.
+    /// </summary>
+    /// <remarks>
+    /// Walks the selection's own text pointers rather than following
+    /// <c>NextBlock</c>, which got this wrong twice over.
+    /// <para>
+    /// <c>Block.NextBlock</c> cannot leave the <c>ListItem</c> or
+    /// <c>TableCell</c> that holds it, so it returned null at the first one:
+    /// selecting three bullets and pressing Centre moved only the first.
+    /// </para>
+    /// <para>
+    /// And the walk stopped on <c>ReferenceEquals(current, last)</c>, so when
+    /// the selection's last paragraph was not in that chain at all - which is
+    /// the normal case for a selection crossing into or out of a table - the
+    /// loop ran on to the end of the container and formatted everything after
+    /// the selection too. Bounding on the pointer comparison instead means the
+    /// selection's end is a limit rather than a landmark to look out for.
+    /// </para>
+    /// <para>
+    /// Returned as a list, not lazily: every caller mutates the paragraphs it
+    /// is given, and enumerating the tree while changing it is a habit worth
+    /// not having.
+    /// </para>
+    /// </remarks>
+    internal static List<Paragraph> ParagraphsIn(TextSelection selection)
     {
-        var current = selection.Start.Paragraph;
-        var last = selection.End.Paragraph;
+        ArgumentNullException.ThrowIfNull(selection);
 
-        while (current is not null)
+        var found = new List<Paragraph>();
+        var seen = new HashSet<Paragraph>();
+        var end = selection.End;
+
+        for (var at = selection.Start;
+             at is not null && at.CompareTo(end) <= 0;
+             at = at.GetNextContextPosition(LogicalDirection.Forward))
         {
-            yield return current;
-
-            if (ReferenceEquals(current, last))
+            if (at.Paragraph is { } paragraph && seen.Add(paragraph))
             {
-                yield break;
+                found.Add(paragraph);
             }
-
-            current = current.NextBlock as Paragraph;
         }
+
+        return found;
     }
 
     private static IEnumerable<Run> RunsIn(TextSelection selection)

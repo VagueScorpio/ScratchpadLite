@@ -76,8 +76,17 @@ public static class FontLicenses
                 continue;
             }
 
+            // A kind this reader cannot open gets a line of its own rather than
+            // being skipped. It used to `continue` in silence, so a bundled
+            // .pfb, .eot, .t42, .dfont or .zip contributed no copyright, no
+            // licence URL and nothing saying it had not been looked at - in the
+            // one file whose stated job is that nobody has to go looking before
+            // shipping (IA-162).
             if (found.Kind is not (FontFileKind.Direct or FontFileKind.Woff or FontFileKind.Woff2))
             {
+                unreadable.Add(
+                    $"{found.RelativePath} - a {found.Kind} file, which this reader does not "
+                    + "open; check its licence by hand");
                 continue;
             }
 
@@ -87,7 +96,7 @@ public static class FontLicenses
             }
             catch (Exception ex) when (ex is FontFormatException or IOException
                                            or UnauthorizedAccessException
-                                           or Formats.FileTooLargeException)
+                                           or Formats.ContentRefusedException)
             {
                 unreadable.Add($"{found.RelativePath} - {ex.Message}");
             }
@@ -107,6 +116,14 @@ public static class FontLicenses
 
     private static FontInspector.Info ReadInfo(FontScanner.Found found)
     {
+        // Capped like every other read of a font file. This one had no limit
+        // at all: it is a build-time errand over the user's own fonts/ folder,
+        // so the files are not hostile - but a 2 GB file dropped in there by
+        // accident took the whole build down with an OutOfMemoryException that
+        // nothing catches, and the folder is exactly where a user puts files
+        // without this program's say-so.
+        Formats.Limits.CheckFileSize(found.Path, Formats.Limits.MaxFontFileBytes);
+
         var bytes = File.ReadAllBytes(found.Path);
 
         using var input = new MemoryStream(bytes, writable: false);
@@ -138,7 +155,13 @@ public static class FontLicenses
         family.Copyright ??= info.Copyright;
         family.License ??= info.LicenseDescription;
         family.Url ??= info.LicenseUrl;
-        family.Embedding = info.EmbeddingRights;
+        // The first face decides, like Copyright, License and Url above. It was
+        // a plain assignment, so a multi-face family reported whichever file
+        // the enumeration happened to reach last (IA-162).
+        if (family.Embedding.Length == 0)
+        {
+            family.Embedding = info.EmbeddingRights;
+        }
 
         if (string.IsNullOrWhiteSpace(info.Copyright)
             && string.IsNullOrWhiteSpace(info.LicenseDescription)
@@ -147,9 +170,15 @@ public static class FontLicenses
             Flag(family, "no licence information in the font at all");
         }
 
-        if ((info.FsType & 0x0200) != 0)
+        // Asked of the one rule that decides embedding, rather than by reading
+        // bit 9 here. This tested 0x0200 - bitmap-embedding-only - and never
+        // tested 0x0002 at all, which is the foundry forbidding embedding
+        // outright: the single most important licence flag was missing from the
+        // list this file exists to put in front of someone before shipping
+        // (IA-172).
+        if (!FontEmbedding.RightsAllow(info.FsType))
         {
-            Flag(family, "embedding is Restricted");
+            Flag(family, $"embedding is restricted - {FontEmbedding.RightsPhrase(info.FsType)}");
         }
 
         var text = $"{info.Copyright} {info.LicenseDescription}";
@@ -198,11 +227,25 @@ public static class FontLicenses
             return text.ToString();
         }
 
-        text.AppendLine($"Generated from {fontDir}");
+        // The folder's name, not its full path. This file is committed and it
+        // ships inside the zip, so an absolute path would publish the build
+        // machine's user name - and "Generated from
+        // C:\Users\<someone>\...\dist\ScratchpadLite\fonts" tells a reader
+        // nothing their own copy does not already tell them.
+        text.AppendLine($"Generated from the {Path.GetFileName(fontDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))}/ folder beside the .exe");
         text.AppendLine($"{families.Count} families, {families.Sum(f => f.Value.Files.Count)} files.");
         text.AppendLine();
 
-        var flagged = families.Values.Where(f => f.Flags.Count > 0).OrderBy(f => f.Name).ToList();
+        // Ordinal, like every other ordering in this method. Two of the three
+        // were culture-sensitive, and InvariantGlobalization is deliberately
+        // false - so this file, which ships inside the zip whose SHA-256 is
+        // published in CHANGELOG.txt, came out in a different order on a
+        // Turkish or Swedish machine and the documented hash could not be
+        // reproduced (IA-162).
+        var flagged = families.Values
+            .Where(f => f.Flags.Count > 0)
+            .OrderBy(f => f.Name, StringComparer.Ordinal)
+            .ToList();
 
         if (flagged.Count > 0)
         {
@@ -239,7 +282,7 @@ public static class FontLicenses
             text.AppendLine();
         }
 
-        foreach (var family in families.Values.OrderBy(f => f.Name, StringComparer.CurrentCultureIgnoreCase))
+        foreach (var family in families.Values.OrderBy(f => f.Name, StringComparer.Ordinal))
         {
             text.AppendLine(family.Name);
             text.AppendLine(new string('-', family.Name.Length));

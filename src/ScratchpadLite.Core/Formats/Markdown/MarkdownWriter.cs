@@ -47,7 +47,7 @@ internal static class MarkdownWriter
         var images = new List<Sidecar>();
         var folder = ImageFolderFor(targetPath);
 
-        WriteBlocks(document.Blocks, text, images, folder, styles, depth: 0, ct);
+        WriteBlocks(document.Blocks, text, images, folder, styles, ct);
 
         return (text.ToString().TrimEnd('\n') + "\n", images);
     }
@@ -58,15 +58,51 @@ internal static class MarkdownWriter
         List<Sidecar> images,
         string imageFolder,
         StyleSheet styles,
-        int depth,
         CancellationToken ct)
     {
         var numbers = new Dictionary<int, int>();
         var previousWasList = false;
 
-        foreach (var block in blocks)
+        for (var i = 0; i < blocks.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
+
+            var block = blocks[i];
+
+            // A run of Code paragraphs is ONE fenced block. The reader splits
+            // a code block into one Code paragraph per line - deliberately, so
+            // the lines stay separate - and the writer fenced per paragraph, so
+            // a ten-line block came back as ten separate fences with blank
+            // lines between them (IA-181). Valid Markdown, unrecognisable as
+            // the original.
+            //
+            // A "Code" style carrying an outline level would be a heading to
+            // WriteParagraph, so that case is left to it rather than grouped
+            // here.
+            if (block is Paragraph { List: null, StyleName: "Code" }
+                && styles["Code"].OutlineLevel is null)
+            {
+                var lines = new List<string>();
+
+                while (i < blocks.Count
+                       && blocks[i] is Paragraph { List: null, StyleName: "Code" } code)
+                {
+                    lines.Add(Raw(code.Inlines));
+                    i++;
+                }
+
+                i--;
+
+                if (previousWasList)
+                {
+                    text.Append('\n');
+                    numbers.Clear();
+                    previousWasList = false;
+                }
+
+                WriteCodeFence(string.Join("\n", lines), text);
+                continue;
+            }
 
             switch (block)
             {
@@ -79,7 +115,7 @@ internal static class MarkdownWriter
 
                     if (paragraph.List is { } list)
                     {
-                        WriteListItem(paragraph, list, body, text, numbers);
+                        WriteListItem(list, body, text, numbers);
                         previousWasList = true;
                         break;
                     }
@@ -104,17 +140,22 @@ internal static class MarkdownWriter
                         previousWasList = false;
                     }
 
+                    // Cleared here too. A table or a rule between two numbered
+                    // lists cleared previousWasList and not the counters, so
+                    // the second list started at 2 - and because a Markdown
+                    // renderer renumbers from the first marker it saw, that
+                    // shifted the whole of it (IA-176).
+                    numbers.Clear();
                     WriteTable(table, text, images, imageFolder, ct);
                     break;
 
                 case HorizontalRule:
                     previousWasList = false;
+                    numbers.Clear();
                     text.Append("---\n\n");
                     break;
             }
         }
-
-        _ = depth;
     }
 
     private static void WriteParagraph(
@@ -158,14 +199,19 @@ internal static class MarkdownWriter
                 break;
 
             case "Code":
-                text.Append("```\n").Append(body).Append("\n```\n\n");
+                WriteCodeFence(Raw(paragraph.Inlines), text);
                 break;
 
             default:
                 if (body.Length == 0)
                 {
-                    break;      // a blank paragraph is a blank line, and the
-                                // two newlines below already provide one
+                    // Nothing of its own. The first blank paragraph after text
+                    // is already covered by the previous paragraph's "\n\n";
+                    // a second and third cannot be expressed in Markdown at
+                    // all and are lost. The comment here used to claim the two
+                    // newlines below provide one, which is only true of the
+                    // first (IA-110).
+                    break;
                 }
 
                 text.Append(body).Append("\n\n");
@@ -173,13 +219,90 @@ internal static class MarkdownWriter
         }
     }
 
+    /// <summary>
+    /// One fenced code block holding <paramref name="raw"/>.
+    /// </summary>
+    /// <remarks>
+    /// The raw text, NOT the escaped body.
+    /// <para>
+    /// Fenced content is literal in Markdown, so the inline escaping the body
+    /// carries would show up as backslashes in the user's own code. Worse, the
+    /// reader does not unescape fenced content - correctly - so the next save
+    /// escaped those backslashes again. Open, save, open, save, and the escapes
+    /// multiplied: \\path became \\\\path became \\\\\\\\path. Progressive
+    /// corruption of exactly the text a person is least willing to have
+    /// altered.
+    /// </para>
+    /// </remarks>
+    private static void WriteCodeFence(string raw, StringBuilder text)
+    {
+        var fence = Fence(raw);
+
+        text.Append(fence).Append('\n').Append(raw).Append('\n').Append(fence).Append("\n\n");
+    }
+
+    /// <summary>
+    /// The text of these inlines with nothing escaped, for somewhere that
+    /// takes its content literally.
+    /// </summary>
+    private static string Raw(IReadOnlyList<Inline> inlines)
+    {
+        var raw = new StringBuilder();
+
+        foreach (var inline in inlines)
+        {
+            if (inline is TextRun run)
+            {
+                raw.Append(run.Text);
+            }
+        }
+
+        return raw.ToString();
+    }
+
+    /// <summary>
+    /// A fence long enough that <paramref name="content"/> cannot close it.
+    /// </summary>
+    /// <remarks>
+    /// Three backticks are the usual fence, but code that itself contains a
+    /// run of three or more would end the block early and the rest of the
+    /// document would be read as Markdown. CommonMark's rule is that the
+    /// closing fence must be at least as long as the opening one, so the
+    /// opening fence is made longer than anything inside.
+    /// </remarks>
+    private static string Fence(string content)
+    {
+        var longest = 0;
+        var run = 0;
+
+        foreach (var c in content)
+        {
+            run = c == '`' ? run + 1 : 0;
+            longest = Math.Max(longest, run);
+        }
+
+        return new string('`', Math.Max(3, longest + 1));
+    }
+
+    /// <remarks>
+    /// Took a <c>Paragraph</c> it discarded with <c>_ = paragraph;</c>
+    /// (IA-105). Everything it needs is in <paramref name="body"/> and
+    /// <paramref name="list"/>.
+    /// </remarks>
     private static void WriteListItem(
-        Paragraph paragraph,
         ListInfo list,
         string body,
         StringBuilder text,
         Dictionary<int, int> numbers)
     {
+        // Coming back out to a shallower level starts the deeper one over.
+        // Nothing ever removed a deeper key, so "1. a" / nested "1. b" /
+        // "2. c" / nested gave the second sublist "2." (IA-176).
+        foreach (var deeper in numbers.Keys.Where(level => level > list.Level).ToArray())
+        {
+            numbers.Remove(deeper);
+        }
+
         // Four spaces a level, not two.
         //
         // A nested list has to be indented at least to its parent item's
@@ -212,14 +335,20 @@ internal static class MarkdownWriter
             .Append(". ")
             .Append(body)
             .Append('\n');
-
-        _ = paragraph;
     }
 
     /// <summary>
-    /// A pipe table. Merged cells are split, with a warning
-    /// (Section 7.2).
+    /// A pipe table (Section 7.2). A merged cell is written as one cell
+    /// followed by empty ones, since Markdown has no spans.
     /// </summary>
+    /// <remarks>
+    /// This used to say "Merged cells are split, with a warning". There is no
+    /// warning: <c>grep -rn -i merged</c> over src/ returned that comment and
+    /// nothing else, and <see cref="Write"/> has no channel to put one in
+    /// (IA-179). What a save to Markdown loses is already covered by the save
+    /// warning the app shows from <c>IrFeatures</c>, which is where a claim
+    /// like that belongs.
+    /// </remarks>
     private static void WriteTable(
         Table table,
         StringBuilder text,
@@ -274,19 +403,56 @@ internal static class MarkdownWriter
         text.Append('\n');
     }
 
+    /// <summary>
+    /// One cell's content as a single line of Markdown.
+    /// </summary>
+    /// <remarks>
+    /// A pipe table cell can hold inline content and nothing else, so a table
+    /// or a rule inside a cell cannot be expressed and its text is flattened
+    /// into the cell instead. It used to iterate <c>is Paragraph</c> only, so
+    /// an inner table's text disappeared without a trace - open a .docx with a
+    /// table inside a table cell, save as Markdown, and the inner text was
+    /// simply gone (IA-179).
+    /// </remarks>
     private static string CellText(Cell cell, List<Sidecar> images, string imageFolder)
     {
         var parts = new List<string>();
 
-        foreach (var block in cell.Blocks)
-        {
-            if (block is Paragraph paragraph)
-            {
-                var body = Inline(paragraph.Inlines, images, imageFolder);
+        Collect(cell.Blocks);
 
-                if (body.Length > 0)
+        void Collect(IReadOnlyList<Block> blocks)
+        {
+            foreach (var block in blocks)
+            {
+                switch (block)
                 {
-                    parts.Add(body);
+                    case Paragraph paragraph:
+                    {
+                        var body = Inline(paragraph.Inlines, images, imageFolder);
+
+                        if (body.Length > 0)
+                        {
+                            parts.Add(body);
+                        }
+
+                        break;
+                    }
+
+                    case Table inner:
+                        foreach (var row in inner.Rows)
+                        {
+                            foreach (var innerCell in row)
+                            {
+                                Collect(innerCell.Blocks);
+                            }
+                        }
+
+                        break;
+
+                    // A rule has no text to keep, and a dash inside a cell
+                    // would read as content the document never had.
+                    default:
+                        break;
                 }
             }
         }
@@ -364,15 +530,25 @@ internal static class MarkdownWriter
             core = "~~" + core + "~~";
         }
 
-        if (style.Bold && style.Italic)
+        // Only formatting the run carries itself becomes a marker. A null
+        // inherits its paragraph style, and Markdown already says that with
+        // the heading's own `#` - so a Heading 1 is not written as
+        // `# **Chapter One**` (IA-189). A false cannot be said at all: `#`
+        // renders bold in every viewer and there is no syntax for "but not
+        // this word", which is a limitation of the format and is listed as
+        // one in USER_GUIDE.md.
+        var bold = style.Bold == true;
+        var italic = style.Italic == true;
+
+        if (bold && italic)
         {
             core = "***" + core + "***";
         }
-        else if (style.Bold)
+        else if (bold)
         {
             core = "**" + core + "**";
         }
-        else if (style.Italic)
+        else if (italic)
         {
             core = "*" + core + "*";
         }

@@ -56,7 +56,7 @@ public partial class Preferences : Window
     /// rather than read here, because asking Windows is the window's business
     /// and the answer is already cached there.
     /// </param>
-    internal void Show(Settings settings, StyleSheet styles, IReadOnlyList<string> languages)
+    internal void Describe(Settings settings, StyleSheet styles, IReadOnlyList<string> languages)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(styles);
@@ -125,7 +125,16 @@ public partial class Preferences : Window
         SingleInstanceBox.IsChecked = settings.SingleInstance;
         TxtBomBox.IsChecked = settings.TxtWriteBom;
 
-        MaxOpenMbBox.Text = (settings.MaxOpenFileBytes / BytesPerMb).ToString(CultureInfo.CurrentCulture);
+        // Rounded up, not down (IA-138). This was integer division, so a limit
+        // that is not a whole number of megabytes - only reachable by hand, by
+        // editing settings.json - was shown one megabyte smaller and then
+        // saved at the number shown. 4.5 MB became 4, and the setting now
+        // caps files the user had been opening. Rounding up means the worst
+        // the round trip does is loosen a limit the file asked for by less
+        // than a megabyte, rather than tightening it.
+        MaxOpenMbBox.Text = Math
+            .Max(1, (long)Math.Ceiling(settings.MaxOpenFileBytes / (double)BytesPerMb))
+            .ToString(CultureInfo.CurrentCulture);
     }
 
     /// <summary>
@@ -150,6 +159,13 @@ public partial class Preferences : Window
 
     private void OnOk(object sender, RoutedEventArgs e)
     {
+        // The red sentence from a previous attempt goes first. It was set to
+        // Visible and never set back, so a complaint the user had already
+        // answered stayed on screen - and in the resizable Preferences window
+        // it stayed while they moved to a tab where it made no sense
+        // (IA-079).
+        Problem.Visibility = Visibility.Collapsed;
+
         if (Commit())
         {
             DialogResult = true;
@@ -169,13 +185,28 @@ public partial class Preferences : Window
     /// <c>ShowDialog</c> throws, so a test that clicked OK would be testing
     /// WPF's dialog rules rather than this dialog's reading and clamping.
     /// </remarks>
+    /// <summary>
+    /// What this dialog quietly changed about what the user typed, for the
+    /// caller to say out loud after the window has closed.
+    /// </summary>
+    /// <remarks>
+    /// Clamping is the right behaviour and the suite asserts it; the defect was
+    /// that nobody found out (IA-081). Empty when the user's numbers were all
+    /// usable as typed.
+    /// </remarks>
+    internal IReadOnlyList<string> Adjustments => _adjustments;
+
+    private readonly List<string> _adjustments = [];
+
     internal bool Commit()
     {
+        _adjustments.Clear();
+
         if (!TryReadSeconds(RecoveryIntervalBox, "recovery", Recovery.MinIntervalSeconds, Recovery.MaxIntervalSeconds, out var recovery)
             || !TryReadSeconds(AutoSaveIntervalBox, "AutoSave", AutoSave.MinIntervalSeconds, AutoSave.MaxIntervalSeconds, out var autoSave)
             || !TryReadInt(SpellLimitBox, "spell check limit", 0, int.MaxValue, out var spellLimit)
-            || !TryReadInt(RecentCountBox, "recent files", 0, 40, out var recentCount)
-            || !TryReadInt(MaxOpenMbBox, "file size limit", 1, 2048, out var maxOpenMb)
+            || !TryReadInt(RecentCountBox, "recent files", 0, Settings.MaxRecentFilesCount, out var recentCount)
+            || !TryReadInt(MaxOpenMbBox, "file size limit", (int)(Settings.MinOpenFileBytes / (1024 * 1024)), (int)(Settings.MaxOpenFileBytesAllowed / (1024 * 1024)), out var maxOpenMb)
             || !TryReadSize(out var size))
         {
             return false;
@@ -271,6 +302,18 @@ public partial class Preferences : Window
         {
             seconds = clamped;
             box.Text = clamped.ToString(CultureInfo.CurrentCulture);
+
+            // Recorded so the caller can say so. Clamping silently and
+            // closing in the same breath meant typing 5 seconds saved 15 with
+            // no indication - the rewritten text was never on screen long
+            // enough to read, and the remark above defends clamping over
+            // refusing on the assumption the user finds out (IA-081).
+            //
+            // Refusing once instead was tried and the suite refused THAT:
+            // AnIntervalAboveTheCeilingIsLoweredToIt asserts that a clamp is
+            // accepted, which is the decision this dialog already made.
+            _adjustments.Add(
+                $"The {what} interval has to be between {min} and {max} seconds, so it was set to {clamped}.");
         }
 
         return true;
@@ -291,8 +334,11 @@ public partial class Preferences : Window
 
         if (clamped != value)
         {
+            // See TryReadSeconds (IA-081).
             value = clamped;
             box.Text = clamped.ToString(CultureInfo.CurrentCulture);
+            _adjustments.Add(
+                $"The {what} has to be between {min} and {max}, so it was set to {clamped}.");
         }
 
         return true;

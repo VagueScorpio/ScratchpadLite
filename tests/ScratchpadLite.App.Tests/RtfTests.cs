@@ -59,8 +59,8 @@ public class RtfTests(ITestOutputHelper output)
 
         var runs = Runs(RoundTrip(document));
 
-        Assert.Contains(runs, r => r.Text == "bold" && r.Style.Bold);
-        Assert.Contains(runs, r => r.Text == "italic" && r.Style.Italic);
+        Assert.Contains(runs, r => r.Text == "bold" && r.Style.Bold == true);
+        Assert.Contains(runs, r => r.Text == "italic" && r.Style.Italic == true);
         Assert.Contains(runs, r => r.Text == "under" && r.Style.Underline != UnderlineKind.None);
         Assert.Contains(runs, r => r.Text == "struck" && r.Style.Strike);
     }
@@ -317,8 +317,8 @@ public class RtfTests(ITestOutputHelper output)
         output.WriteLine(text);
 
         Assert.Contains("Plain text.", text, StringComparison.Ordinal);
-        Assert.Contains(runs, r => r.Text.Contains("Bold", StringComparison.Ordinal) && r.Style.Bold);
-        Assert.Contains(runs, r => r.Text.Contains("italic", StringComparison.Ordinal) && r.Style.Italic);
+        Assert.Contains(runs, r => r.Text.Contains("Bold", StringComparison.Ordinal) && r.Style.Bold == true);
+        Assert.Contains(runs, r => r.Text.Contains("italic", StringComparison.Ordinal) && r.Style.Italic == true);
         Assert.Contains(
             runs,
             r => r.Text.Contains("underlined", StringComparison.Ordinal)
@@ -369,7 +369,7 @@ public class RtfTests(ITestOutputHelper output)
 
         Assert.True(
             heading.StyleName != StyleSheet.NormalStyleName
-            || heading.Inlines.OfType<TextRun>().Any(r => r.Style.Bold),
+            || heading.Inlines.OfType<TextRun>().Any(r => r.Style.Bold == true),
             "a Word heading arrived as neither a style nor bold text");
 
         var table = Assert.IsType<Table>(Assert.Single(document.Blocks, b => b is Table));
@@ -411,7 +411,7 @@ public class RtfTests(ITestOutputHelper output)
         Assert.Contains("A LibreOffice Heading", text, StringComparison.Ordinal);
         Assert.Contains("First item", text, StringComparison.Ordinal);
         Assert.Contains("Second item", text, StringComparison.Ordinal);
-        Assert.Contains(runs, r => r.Text.Contains("bold", StringComparison.Ordinal) && r.Style.Bold);
+        Assert.Contains(runs, r => r.Text.Contains("bold", StringComparison.Ordinal) && r.Style.Bold == true);
         Assert.Contains(runs, r => r.Style.Color is not null);
     }
 

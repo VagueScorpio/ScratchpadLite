@@ -176,6 +176,20 @@ public static class Type2Writer
                 break;
 
             default:
+                // Operator 28 carries a 16-bit operand, so anything outside
+                // that range would be written truncated - silently wrong
+                // coordinates rather than a refusal. Safe today only because
+                // AddNumber above range-checks before calling here; the
+                // contract is made local so a second caller cannot get it
+                // wrong (IA-060).
+                if (value is < -32768 or > 32767)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(value),
+                        value,
+                        "a Type 2 integer operand must fit in 16 bits");
+                }
+
                 code.Add(28);
                 code.Add((byte)(value >> 8));
                 code.Add((byte)value);

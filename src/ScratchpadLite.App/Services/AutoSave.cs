@@ -47,14 +47,22 @@ internal sealed class AutoSave
     /// <summary>A walk longer than this makes a document a slow one.</summary>
     internal const int SlowWalkMilliseconds = 100;
 
-    internal const int MinIntervalSeconds = 15;
+    // One range, defined on Settings, so the clamp on load and the clamp here
+    // cannot disagree (IA-072).
+    internal const int MinIntervalSeconds = Settings.MinIntervalSeconds;
 
-    internal const int MaxIntervalSeconds = 30 * 60;
+    internal const int MaxIntervalSeconds = Settings.MaxIntervalSeconds;
 
     private readonly HashSet<Guid> _slow = [];
     private readonly Dictionary<Guid, string> _toldAbout = [];
 
     private DispatcherTimer? _timer;
+
+    /// <summary>
+    /// The interval the timer is actually running at, or null when it is not
+    /// running. See Recovery.Interval (IA-200).
+    /// </summary>
+    internal TimeSpan? Interval => _timer?.Interval;
 
     internal bool Enabled { get; set; }
 

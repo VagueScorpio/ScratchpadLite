@@ -29,6 +29,76 @@ $version = ([xml](Get-Content $propsPath)).Project.PropertyGroup.Version
 if (-not $version) { throw "No <Version> found in $propsPath" }
 Write-Host "Version $version (from Directory.Build.props)"
 
+# A pushed tag names the release; <Version> names the two zips inside it, and
+# nothing compared the two (IA-211). Pushing v1.12 without bumping the props
+# file produced a release called v1.12 carrying ScratchpadLite-v1.11-*.zip, and
+# the workflow's fail_on_unmatched_files could not notice, because dist\*.zip
+# still matched. Checked here rather than in the workflow so a local run of the
+# same script sees the same rule.
+if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME -like 'v*') {
+    if ($env:GITHUB_REF_NAME -ne "v$version") {
+        throw ("Tag $($env:GITHUB_REF_NAME) does not match <Version> $version in " +
+               'Directory.Build.props. Bump the version and retag, or delete the tag.')
+    }
+    Write-Host "Tag $($env:GITHUB_REF_NAME) matches <Version>."
+}
+
+# Both zips are written with these helpers rather than Compress-Archive, which
+# stores backslash entry names against ZIP APPNOTE 4.4.17.1 (IA-215). Info-ZIP
+# warns and extracts anyway, .NET extracts silently, but a published archive
+# should not need either tool's goodwill.
+#
+# Windows PowerShell 5.1 needs the assembly loading; PowerShell 7, which is what
+# the CI job uses, already has the type and refuses this name. Either way the
+# check below is what decides.
+try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop } catch { }
+if (-not ('System.IO.Compression.ZipFile' -as [type])) {
+    throw 'System.IO.Compression.ZipFile is not available, so the zips cannot be written.'
+}
+
+function New-ZipFromDirectory($sourceDir, $destination, $prefix) {
+    $base = (Resolve-Path $sourceDir).Path.TrimEnd('\')
+    $archive = [IO.Compression.ZipFile]::Open($destination, 'Create')
+    try {
+        foreach ($file in Get-ChildItem $sourceDir -Recurse -File -Force | Sort-Object FullName) {
+            $relative = $file.FullName.Substring($base.Length + 1).Replace('\', '/')
+            $name = if ($prefix) { "$prefix/$relative" } else { $relative }
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, $file.FullName, $name, 'Optimal') | Out-Null
+        }
+    }
+    finally { $archive.Dispose() }
+}
+
+function Get-Median($values) {
+    # Four runs have no single middle value, and the old Floor(count / 2) index
+    # returned the third smallest of four - a figure biased upward by
+    # construction, and the one published in CHANGELOG.txt as evidence against
+    # the 1.0 s budget (IA-216). The historical numbers are left as they were
+    # recorded: they were measured with the old formula, and retro-editing them
+    # would misreport what was run.
+    $sorted = @($values | Sort-Object)
+    $half = [int][math]::Floor($sorted.Count / 2)
+    if ($sorted.Count % 2 -eq 1) { return $sorted[$half] }
+    return ($sorted[$half - 1] + $sorted[$half]) / 2
+}
+
+function Copy-TextDocument($from, $to) {
+    # .gitattributes states the intent in as many words - keep text files CRLF
+    # "in the working tree and in the shipped zip" - and Copy-Item shipped
+    # whatever endings happened to be on disk, which sent five of the six
+    # documents out LF (IA-214). Normalised on the way into dist, so the
+    # guarantee holds however the tree was last saved.
+    #
+    # The bytes go through ISO-8859-1, which maps every byte to one character
+    # and back again unchanged. That keeps a UTF-8 em dash, and a BOM if there
+    # is one, exactly as it was: the only bytes this touches are CR and LF.
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $text = $latin1.GetString([IO.File]::ReadAllBytes($from))
+    $text = [regex]::Replace($text, "`r`n|`r|`n", "`r`n")
+    [IO.File]::WriteAllBytes($to, $latin1.GetBytes($text))
+}
+
 # ------------------------------------------------------------------ 2. tests --
 if ($SkipTests) {
     Write-Warning 'Tests skipped (-SkipTests). A phase gate must never skip them.'
@@ -116,7 +186,7 @@ $docs = @{
 }
 foreach ($source in $docs.Keys) {
     $from = Join-Path $repo $source
-    if (Test-Path $from) { Copy-Item $from (Join-Path $distApp $docs[$source]) -Force }
+    if (Test-Path $from) { Copy-TextDocument $from (Join-Path $distApp $docs[$source]) }
     else { Write-Warning "missing: $source" }
 }
 
@@ -138,7 +208,19 @@ function Measure-Startup($exePath, $runs) {
 
     for ($i = 1; $i -le $runs; $i++) {
         if (Test-Path $measureFile) { Remove-Item $measureFile -Force }
-        Start-Process -FilePath $exePath -ArgumentList '--measure-startup' -Wait -NoNewWindow
+
+        # -Wait has no timeout, and this is a GUI executable: a modal dialog or
+        # a hung single-instance handshake on a runner blocked the job until
+        # GitHub's six-hour default (IA-218). Waited on explicitly instead, with
+        # the same 60 s per launch a 1.0 s budget can afford to call dead.
+        $process = Start-Process -FilePath $exePath -ArgumentList '--measure-startup' `
+            -NoNewWindow -PassThru
+        if (-not $process.WaitForExit(60000)) {
+            Write-Warning "run $i did not exit within 60 s; killed"
+            try { $process.Kill() } catch { }
+            $process.WaitForExit(5000) | Out-Null
+            continue
+        }
 
         if ((Test-Path $measureFile) -and ((Get-Content $measureFile -Raw) -match 'startup_ms=([\d\.]+)')) {
             $ms = [double]$Matches[1]
@@ -157,8 +239,8 @@ function Measure-Startup($exePath, $runs) {
 $runs = Measure-Startup $exe 5
 if ($runs.Count -ge 2) {
     # Runs 2 to 5 only: the first run also prepares the fonts (Section 11.2).
-    $warm = $runs[1..($runs.Count - 1)] | Sort-Object
-    $median = $warm[[int]([math]::Floor($warm.Count / 2))]
+    $warm = @($runs[1..($runs.Count - 1)] | Sort-Object)
+    $median = Get-Median $warm
     Write-Host ("Median of runs 2-{0}: {1:F0} ms   (spread {2:F0} to {3:F0} ms)" -f `
         $runs.Count, $median, $warm[0], $warm[-1])
 
@@ -214,8 +296,7 @@ if ($MeasureVariants) {
         Write-Host "`n$($v.Name): exe $sizeMb MB"
         $vr = Measure-Startup $variantExe 5
         if ($vr.Count -ge 2) {
-            $vw = $vr[1..($vr.Count - 1)] | Sort-Object
-            Write-Host ("  median: {0:F0} ms" -f $vw[[int]([math]::Floor($vw.Count / 2))])
+            Write-Host ("  median: {0:F0} ms" -f (Get-Median $vr[1..($vr.Count - 1)]))
         }
     }
     Write-Host "`nUse the fastest. If that is the variant with native libraries beside the exe, it breaks one-file: ask before choosing it."
@@ -230,7 +311,7 @@ Get-ChildItem $distRoot -Directory | Where-Object { $_.Name -like 'variant-*' } 
 
 $zip = Join-Path $distRoot "ScratchpadLite-v$version-windows-x64.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path $distApp -DestinationPath $zip
+New-ZipFromDirectory $distApp $zip 'ScratchpadLite'
 
 # ------------------------------------------------------------ 8b. source zip --
 # Section 0 asks for a zip of the whole source tree at every phase gate, with a
@@ -243,7 +324,13 @@ Compress-Archive -Path $distApp -DestinationPath $zip
 # binaries are left out; fonts\README.txt stays, because it ships.
 Step 'Source zip'
 
-$excludedDirs = @('bin', 'obj', 'dist', '.git', '.vs', 'node_modules', '.optimization')
+# The source zip is built by walking the file system, deliberately, so that
+# uncommitted work still ships at a phase gate. The cost of that is this list:
+# anything not meant to be published has to be named here, and three times now
+# something has been added to the tree that was not (the blueprint, then
+# .optimization, then redteam and audit). Add new working folders here when you
+# create them.
+$excludedDirs = @('bin', 'obj', 'dist', '.git', '.vs', 'node_modules', '.optimization', 'redteam', 'audit')
 
 $sourceFiles = Get-ChildItem $repo -Recurse -File -Force | Where-Object {
     $relative = $_.FullName.Substring($repo.Length + 1)
@@ -267,7 +354,13 @@ $sourceFiles = Get-ChildItem $repo -Recurse -File -Force | Where-Object {
     -not ($inExcludedDir -or $isFontBinary -or $isFixture -or $isBundle -or $isBlueprint)
 }
 
-$listing = Join-Path $repo 'FILES.txt'
+# FILES.txt used to be written into the repository root and deleted seventeen
+# lines later, with no try/finally under $ErrorActionPreference = 'Stop'. Any
+# failure in between - a locked file, a full disk, a refused archive - left it
+# behind as untracked litter that the NEXT source zip would then ship as a
+# project file (IA-219). It is written into dist\ now and staged from there, so
+# the repository root is never touched and nothing has to be cleaned up.
+$listing = Join-Path $distRoot 'FILES.txt'
 $lines = @(
     "Scratchpad Lite v$version - every file in the source bundle",
     ('=' * 60),
@@ -286,14 +379,17 @@ if (Test-Path $sourceZip) { Remove-Item $sourceZip -Force }
 # Staged into a folder first, so the zip keeps the tree's shape rather than a
 # flat list of files.
 $staging = Join-Path $distRoot "src-v$version"
-foreach ($file in $sourceFiles + (Get-Item $listing)) {
+if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
+foreach ($file in $sourceFiles) {
     $relative = $file.FullName.Substring($repo.Length + 1)
     $target = Join-Path $staging $relative
     New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force | Out-Null
     Copy-Item $file.FullName $target -Force
 }
+New-Item -ItemType Directory -Path $staging -Force | Out-Null
+Copy-Item $listing (Join-Path $staging 'FILES.txt') -Force
 
-Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $sourceZip
+New-ZipFromDirectory $staging $sourceZip ''
 Remove-Item $staging -Recurse -Force
 Remove-Item $listing -Force
 

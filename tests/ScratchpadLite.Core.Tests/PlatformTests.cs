@@ -163,11 +163,45 @@ public class AppPathsTests
         Assert.True(Directory.Exists(AppPaths.LogDir));
     }
 
+    /// <remarks>
+    /// Puts the font folder back (IA-196). This left <c>AppPaths.FontDir</c>
+    /// pointing at a folder that does not exist for every test that ran after
+    /// it in this assembly. Harmless in the current ordering, because
+    /// <c>FontPreparerTests</c> passes explicit paths - but
+    /// <c>AssemblyInfo.cs</c> disables parallelisation precisely because this
+    /// family of tests shares global state, and a latent order dependency is
+    /// the thing that makes a reorder expensive later.
+    /// </remarks>
     [Fact]
     public void OverrideFontDir_ResolvesARelativePathAgainstTheProgramFolder()
     {
-        AppPaths.OverrideFontDir("test-fonts");
+        var before = AppPaths.FontDir;
 
-        Assert.Equal(Path.Combine(AppPaths.ProgramDir, "test-fonts"), AppPaths.FontDir.TrimEnd('\\'));
+        try
+        {
+            AppPaths.OverrideFontDir("test-fonts");
+
+            Assert.Equal(
+                Path.Combine(AppPaths.ProgramDir, "test-fonts"),
+                AppPaths.FontDir.TrimEnd('\\'));
+        }
+        finally
+        {
+            AppPaths.OverrideFontDir(before);
+        }
+    }
+
+    /// <summary>
+    /// IA-196's own guard: the test above has to leave the font folder where
+    /// the module initializer put it, or every test after it in this assembly
+    /// is looking at a folder that does not exist.
+    /// </summary>
+    [Fact]
+    public void TheFontFolderIsStillWhereTheTestRunPutIt()
+    {
+        Assert.StartsWith(
+            Path.GetTempPath().TrimEnd('\\'),
+            Path.GetFullPath(AppPaths.FontDir),
+            StringComparison.OrdinalIgnoreCase);
     }
 }

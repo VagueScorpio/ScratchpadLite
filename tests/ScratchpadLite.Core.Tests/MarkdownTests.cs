@@ -118,8 +118,8 @@ public class MarkdownTests(ITestOutputHelper output)
         var paragraph = Assert.IsType<Paragraph>(RoundTrip(document).Blocks[0]);
         var runs = paragraph.Inlines.OfType<TextRun>().ToList();
 
-        Assert.Contains(runs, r => r.Text == "bold" && r.Style.Bold);
-        Assert.Contains(runs, r => r.Text == "italic" && r.Style.Italic);
+        Assert.Contains(runs, r => r.Text == "bold" && r.Style.Bold == true);
+        Assert.Contains(runs, r => r.Text == "italic" && r.Style.Italic == true);
         Assert.Contains(runs, r => r.Text == "struck" && r.Style.Strike);
     }
 
@@ -334,6 +334,52 @@ public class MarkdownTests(ITestOutputHelper output)
         Assert.Equal("var answer = 42;", AllText(RoundTrip(document)));
     }
 
+    /// <summary>
+    /// Code inside a fence is written literally, and stays literal however
+    /// many times the file is saved (audit IA-020).
+    /// </summary>
+    /// <remarks>
+    /// The fenced block used to be given the inline-escaped text. Markdown
+    /// treats fenced content as literal, so the escapes appeared as
+    /// backslashes in the user's code - and because the reader correctly does
+    /// not unescape fenced content, the next save escaped those backslashes
+    /// again. Opening and saving repeatedly multiplied them.
+    /// </remarks>
+    [Fact]
+    public void CodeInAFenceIsNotEscapedAndDoesNotGrowOnEverySave()
+    {
+        const string code = @"C:\Users\name\*.txt and _under_ and [a](b)";
+
+        var document = Document(Text(code, styleName: "Code"));
+
+        Assert.Contains(code, Write(document), StringComparison.Ordinal);
+
+        // Three saves. The text has to be the same after each one, which is
+        // what "does not grow" means.
+        var once = RoundTrip(document);
+        var twice = RoundTrip(once);
+        var thrice = RoundTrip(twice);
+
+        Assert.Equal(code, AllText(once));
+        Assert.Equal(code, AllText(twice));
+        Assert.Equal(code, AllText(thrice));
+    }
+
+    [Fact]
+    public void CodeContainingABacktickFenceCannotCloseItsOwnBlock()
+    {
+        // Code holding ``` would have ended the block early, and the rest of
+        // the document would then be read as Markdown. CommonMark allows a
+        // longer opening fence for exactly this.
+        const string code = "```\nnot the end\n```";
+
+        var document = Document(Text(code, styleName: "Code"));
+        var paragraph = Assert.IsType<Paragraph>(RoundTrip(document).Blocks[0]);
+
+        Assert.Equal("Code", paragraph.StyleName);
+        Assert.Equal(code, AllText(RoundTrip(document)));
+    }
+
     [Fact]
     public void QuoteStyleBecomesABlockQuoteAndComesBack()
     {
@@ -429,8 +475,11 @@ public class MarkdownTests(ITestOutputHelper output)
             paragraph.Inlines.OfType<TextRun>(),
             run =>
             {
-                Assert.False(run.Style.Bold);
-                Assert.False(run.Style.Italic);
+                // NotEqual(true), not False: since IA-189 a run that carries
+                // no weight of its own says null, and either answer means
+                // "escaping did not become emphasis".
+                Assert.NotEqual(true, run.Style.Bold);
+                Assert.NotEqual(true, run.Style.Italic);
                 Assert.False(run.Style.Strike);
             });
     }
@@ -740,7 +789,7 @@ public class MarkdownTests(ITestOutputHelper output)
         Assert.Contains(after.Blocks, b => b is HorizontalRule);
         Assert.Contains(
             after.Blocks.OfType<Paragraph>().SelectMany(p => p.Inlines).OfType<TextRun>(),
-            r => r.Text == "bold" && r.Style.Bold);
+            r => r.Text == "bold" && r.Style.Bold == true);
         Assert.Contains(
             after.Blocks.OfType<Paragraph>().SelectMany(p => p.Inlines).OfType<TextRun>(),
             r => r.Style.Link is not null);

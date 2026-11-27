@@ -55,7 +55,13 @@ internal static class SessionFiles
                 stream => JsonSerializer.Serialize(stream, files, SessionFilesJson.Default.OpenFiles),
                 keepBak: false);
         }
-        catch (Exception ex)
+        // Narrowed from a bare Exception, which would have hidden a
+        // programming error as a warning line (IA-111). AtomicWrite converts
+        // what it catches into SaveException and throws ArgumentException from
+        // its own path guard; the serializer can throw JsonException.
+        catch (Exception ex) when (ex is FileOps.SaveException
+                                      or ArgumentException
+                                      or JsonException)
         {
             Log.Warn($"session.json could not be written ({ex.GetType().Name})");
         }

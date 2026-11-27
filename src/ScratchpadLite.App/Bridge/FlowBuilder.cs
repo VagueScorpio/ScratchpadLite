@@ -5,6 +5,7 @@ using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using ScratchpadLite.App.Fonts;
+using ScratchpadLite.Core.Formats;
 using ScratchpadLite.Core.Model;
 using ScratchpadLite.Core.Platform;
 using IrBlock = ScratchpadLite.Core.Model.Block;
@@ -89,9 +90,36 @@ internal static class FlowBuilder
     /// Turns IR blocks into WPF blocks, gathering runs of list paragraphs into
     /// List elements as it goes.
     /// </summary>
-    internal static IReadOnlyList<WpfBlock> BuildBlocks(
-        IReadOnlyList<IrBlock> blocks, StyleSheet styles, Guid? documentId = null)
+    /// <summary>
+    /// Refuses IR that nests past <see cref="Limits.MaxBlockDepth"/>.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Limits.CheckDepth"/> caps every document read from a file,
+    /// which covers the common way in. It does not cover IR that reaches here
+    /// without being read - a hand-edited recovery file, a session restore -
+    /// and this recursion was measured dying between 800 and 1,000 levels,
+    /// inside WPF's own tree walk rather than in these frames, which is why it
+    /// cannot be caught (IA-192). Same limit as the readers and the walker:
+    /// one number, so a document one of them accepts cannot kill another.
+    /// </remarks>
+    private static void CheckNesting(int depth)
     {
+        if (depth > Limits.MaxBlockDepth)
+        {
+            throw new DocumentTooDeepException(
+                $"This document nests its content more than {Limits.MaxBlockDepth} deep, "
+                + "which is past what can be opened safely.");
+        }
+    }
+
+    internal static IReadOnlyList<WpfBlock> BuildBlocks(
+        IReadOnlyList<IrBlock> blocks,
+        StyleSheet styles,
+        Guid? documentId = null,
+        int depth = 1)
+    {
+        CheckNesting(depth);
+
         var result = new List<WpfBlock>(blocks.Count);
         var at = 0;
 
@@ -119,9 +147,15 @@ internal static class FlowBuilder
             result.Add(blocks[at] switch
             {
                 IrParagraph paragraph => BuildParagraph(paragraph, styles, documentId),
-                IrTable table => BuildTable(table, styles, documentId),
+                IrTable table => BuildTable(table, styles, documentId, depth),
                 HorizontalRule => BuildRule(),
-                var other => throw new InvalidOperationException($"unknown block type {other.GetType().Name}"),
+
+                // Skipped with a word, not thrown. This threw on the UI
+                // thread in the middle of opening a file, which loses the
+                // document for a block type the IR gained and this method did
+                // not - while everything else in this file that cannot be
+                // represented is left out and logged (IA-115).
+                var other => Skip(other),
             });
 
             at++;
@@ -346,8 +380,21 @@ internal static class FlowBuilder
         return list.ListItems.LastListItem!;
     }
 
+    /// <summary>
+    /// An empty paragraph standing in for a block this build cannot
+    /// represent, so the rest of the document still opens.
+    /// </summary>
+    private static WpfBlock Skip(IrBlock block)
+    {
+        Log.Debug(
+            $"opening: the {block.GetType().Name} block is not something the editor can "
+            + "show, so it was left out");
+
+        return new WpfParagraph();
+    }
+
     private static WpfTable BuildTable(
-        IrTable table, StyleSheet styles, Guid? documentId = null)
+        IrTable table, StyleSheet styles, Guid? documentId = null, int depth = 1)
     {
         var wpf = new WpfTable
         {
@@ -355,13 +402,23 @@ internal static class FlowBuilder
             Margin = new Thickness(0, 0, 0, Units.PointsToDips(8)),
         };
 
-        var columns = table.Rows.Count == 0 ? 0 : table.Rows.Max(r => r.Sum(c => c.ColSpan));
+        var columns = table.Rows.Count == 0
+            ? 0
+            : table.Rows.Max(r => r.Sum(c => Math.Clamp(c.ColSpan, 1, Limits.MaxTableSpan)));
 
         for (var c = 0; c < columns; c++)
         {
             wpf.Columns.Add(new TableColumn
             {
-                Width = table.ColWidthsPt is { } widths && c < widths.Count
+                // A recorded width of zero or less means "the walker had no
+                // absolute width for this column", not "this column is zero
+                // wide". FlowWalker writes 0 for an Auto column and only drops
+                // the list when EVERY column is 0, so a table mixing one fixed
+                // column with one auto column came back with the auto column
+                // collapsed and its text out of sight. The round trip cannot
+                // catch that: walking the collapsed table produces 0 again, so
+                // builder and walker agree with each other on a wrong answer.
+                Width = table.ColWidthsPt is { } widths && c < widths.Count && widths[c] > 0
                     ? new GridLength(Units.PointsToDips(widths[c]))
                     : GridLength.Auto,
             });
@@ -381,8 +438,12 @@ internal static class FlowBuilder
             {
                 var wpfCell = new TableCell
                 {
-                    ColumnSpan = Math.Max(1, cell.ColSpan),
-                    RowSpan = Math.Max(1, cell.RowSpan),
+                    // Clamped, not just floored at 1. A span read from a
+                    // document is an unbounded integer, and everything
+                    // downstream - the column count above, the resolved grid
+                    // the table commands build - sizes itself from it.
+                    ColumnSpan = Math.Clamp(cell.ColSpan, 1, Limits.MaxTableSpan),
+                    RowSpan = Math.Clamp(cell.RowSpan, 1, Limits.MaxTableSpan),
                     Padding = new Thickness(Units.PointsToDips(4)),
                     BorderThickness = thickness,
                 };
@@ -397,7 +458,7 @@ internal static class FlowBuilder
                     wpfCell.Background = shading;
                 }
 
-                foreach (var block in BuildBlocks(cell.Blocks, styles, documentId))
+                foreach (var block in BuildBlocks(cell.Blocks, styles, documentId, depth + 1))
                 {
                     wpfCell.Blocks.Add(block);
                 }
@@ -492,21 +553,24 @@ internal static class FlowBuilder
             SpProps.SetRequestedFont(run, family);
         }
 
-        var baseSize = character.SizePt ?? style.SizePt;
+        var baseSize = Usable(character.SizePt ?? style.SizePt);
 
-        if (character.SizePt is { } size && Math.Abs(size - style.SizePt) > 0.001)
+        if (character.SizePt is { } size && Math.Abs(Usable(size) - style.SizePt) > 0.001)
         {
-            run.FontSize = Units.PointsToDips(size);
+            run.FontSize = Units.PointsToDips(Usable(size));
         }
 
-        if (character.Bold != style.Bold)
+        // null is "inherit", so nothing is set and the paragraph's own weight
+        // reaches the run. Setting Normal there is what used to open a
+        // Markdown or ODT heading with its text not bold (IA-189).
+        if (character.Bold is { } bold && bold != style.Bold)
         {
-            run.FontWeight = character.Bold ? FontWeights.Bold : FontWeights.Normal;
+            run.FontWeight = bold ? FontWeights.Bold : FontWeights.Normal;
         }
 
-        if (character.Italic != style.Italic)
+        if (character.Italic is { } italic && italic != style.Italic)
         {
-            run.FontStyle = character.Italic ? FontStyles.Italic : FontStyles.Normal;
+            run.FontStyle = italic ? FontStyles.Italic : FontStyles.Normal;
         }
 
         if (character.Underline != UnderlineKind.None || character.Strike)
@@ -548,7 +612,7 @@ internal static class FlowBuilder
             SpProps.SetBaseSizePt(run, baseSize);
             SpProps.SetVAlign(run, character.Vertical);
 
-            run.FontSize = Units.PointsToDips(baseSize) * Editor.FormatCommands.VerticalShrink;
+            run.FontSize = Units.PointsToDips(Usable(baseSize)) * Editor.FormatCommands.VerticalShrink;
         }
 
         if (character.SmallCaps)
@@ -619,8 +683,14 @@ internal static class FlowBuilder
         {
             var bitmap = new BitmapImage();
 
+            // Disposed, which OnLoad makes safe (IA-115): EndInit has decoded
+            // the whole image into the bitmap by then, so nothing reads the
+            // stream afterwards. It held no unmanaged resource either way;
+            // left open it simply read as a leak.
+            using var source = new MemoryStream(image.Data, writable: false);
+
             bitmap.BeginInit();
-            bitmap.StreamSource = new MemoryStream(image.Data, writable: false);
+            bitmap.StreamSource = source;
             bitmap.CacheOption = BitmapCacheOption.OnLoad;
             bitmap.EndInit();
             bitmap.Freeze();
@@ -641,10 +711,20 @@ internal static class FlowBuilder
 
             return new InlineUIContainer(element);
         }
-        catch (Exception ex) when (ex is NotSupportedException or ArgumentException or IOException)
+        catch (Exception ex) when (ex is NotSupportedException
+                                      or ArgumentException
+                                      or IOException
+                                      or FileFormatException)
         {
             // An image format WPF cannot decode. Dropping it loses the picture
             // but keeps the document openable, and the warning list says so.
+            //
+            // FileFormatException is the one WPF's decoder actually throws for
+            // "the image format is unrecognized", and it derives from
+            // FormatException, NOT IOException - so it used to escape this
+            // filter, escape Build, and crash the open, which is the opposite
+            // of what the line above promises. DocumentIo already named the
+            // type; the bridge had not been told.
             Log.Warn($"an image could not be decoded ({image.Mime}, {image.Data.Length} bytes): {ex.Message}");
             return null;
         }
@@ -681,4 +761,20 @@ internal static class FlowBuilder
 
         return brush;
     }
+
+    /// <summary>
+    /// A point size the layout engine will accept.
+    /// </summary>
+    /// <remarks>
+    /// A run size arrives from the document, and a w:sz of 0 or a negative one
+    /// is an ArgumentException from WPF - '0' is not a valid value for property
+    /// 'FontSize' - thrown in the middle of building the document, which used
+    /// to take the whole open down with it. Reproduced from all three of the
+    /// readers that can produce it. The style sheet is clamped where it loads;
+    /// this is the same bound for the value a FILE supplies.
+    /// </remarks>
+    private static double Usable(double sizePt) =>
+        double.IsFinite(sizePt)
+            ? Math.Clamp(sizePt, StyleSheet.MinSizePt, StyleSheet.MaxSizePt)
+            : StyleSheet.Default[StyleSheet.NormalStyleName].SizePt;
 }

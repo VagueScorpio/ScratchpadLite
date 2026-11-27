@@ -65,6 +65,7 @@ internal static class LinkSupport
         return pointer?.GetAdjacentElement(LogicalDirection.Forward) as Hyperlink;
     }
 
+
     /// <summary>
     /// What the Ctrl+K dialog should start with: the existing link's target and
     /// text, or the selected text with an empty target.
@@ -103,6 +104,14 @@ internal static class LinkSupport
 
         try
         {
+            // LinkAt, the lenient lookup, deliberately - and it has to stay
+            // the same one MainWindow uses to fill the Ctrl+K dialog through
+            // LinkSupport.Current. Audit IA-154 reads this as "Ctrl+K just
+            // after a link silently retargets it", but the dialog opens
+            // showing that link's address and text, so the user is told
+            // exactly which link they are about to change before confirming.
+            // Making this stricter than Current would be the real defect: the
+            // dialog would show the old link while a new one was created.
             if (LinkAt(editor) is { } existing)
             {
                 Retarget(existing, url);
@@ -353,7 +362,7 @@ internal static class LinkSupport
         {
             Ask(
                 owner,
-                $"Scratchpad Lite does not understand this link:\n\n{Shorten(target)}\n\n"
+                $"Scratchpad Lite does not understand this link:\n\n{ForConfirmation(target)}\n\n"
                 + "It is not an address Windows can open.",
                 MessageBoxButton.OK);
 
@@ -369,7 +378,7 @@ internal static class LinkSupport
                 owner,
                 "This link does not go to a web page or an email address. "
                 + "Opening it will hand it to Windows, which may start another program.\n\n"
-                + $"Address:\n{Shorten(uri.ToString())}\n\nOpen it?",
+                + $"Address:\n{ForConfirmation(uri.ToString())}\n\nOpen it?",
                 MessageBoxButton.YesNo);
 
             if (answer != MessageBoxResult.Yes)
@@ -393,7 +402,7 @@ internal static class LinkSupport
 
             Ask(
                 owner,
-                $"Windows could not open this link:\n\n{Shorten(uri.ToString())}",
+                $"Windows could not open this link:\n\n{ForConfirmation(uri.ToString())}",
                 MessageBoxButton.OK);
 
             return false;
@@ -432,8 +441,41 @@ internal static class LinkSupport
     /// grows until its buttons are off the screen - at which point the user
     /// cannot say no.
     /// </remarks>
-    private static string Shorten(string target) =>
-        target.Length <= 200 ? target : target[..200] + "...";
+    /// <summary>
+    /// An address for a dialog that is about to ask the user to trust it.
+    /// </summary>
+    /// <remarks>
+    /// This used to be the first 200 characters and an ellipsis, under a
+    /// comment claiming "the full address is shown". For a confirmation
+    /// prompt, cutting the END is the worst possible choice: a target padded
+    /// past 200 characters showed a harmless-looking prefix and hid what
+    /// Windows would actually be handed. The dialog existed to let someone
+    /// judge the address, and it removed the part worth judging.
+    /// <para>
+    /// A very long address still cannot be shown whole - a MessageBox would
+    /// grow past the screen, which is why there was a limit at all - so both
+    /// ends are kept, with a count of what sits between them. The scheme and
+    /// the final component are the two things that matter, and they are now
+    /// both always visible.
+    /// </para>
+    /// </remarks>
+    internal static string ForConfirmation(string target)
+    {
+        const int Whole = 420;
+        const int Head = 260;
+        const int Tail = 140;
+
+        if (string.IsNullOrEmpty(target) || target.Length <= Whole)
+        {
+            return target;
+        }
+
+        var omitted = target.Length - Head - Tail;
+
+        return target[..Head]
+            + $"{Environment.NewLine}   … {omitted} more characters … {Environment.NewLine}"
+            + target[^Tail..];
+    }
 
     private static DependencyObject? Parent(DependencyObject node) => node switch
     {

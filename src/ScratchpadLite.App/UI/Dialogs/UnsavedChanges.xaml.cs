@@ -14,7 +14,13 @@ namespace ScratchpadLite.App.UI.Dialogs;
 /// </remarks>
 public partial class UnsavedChanges : Window
 {
-    public UnsavedChanges() => InitializeComponent();
+    public UnsavedChanges()
+    {
+        InitializeComponent();
+
+        // The XAML MaxHeight is a constant; the screen is not (IA-088).
+        DialogFit.ToWorkArea(this);
+    }
 
     internal enum Answer { Cancel, Save, Discard }
 
@@ -25,6 +31,12 @@ public partial class UnsavedChanges : Window
         ArgumentNullException.ThrowIfNull(titles);
 
         var names = titles.ToList();
+
+        // Cleared first, as RecoveryDialog.Describe does (IA-138). Appending
+        // was safe only because each instance of this window is described
+        // exactly once, which is a fact about the one caller rather than
+        // anything this method guarantees.
+        Names.Items.Clear();
 
         Heading.Text = names.Count == 1
             ? "This document has changes you have not saved:"

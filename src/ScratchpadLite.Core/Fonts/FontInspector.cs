@@ -49,17 +49,37 @@ public static class FontInspector
         public bool IsVariable { get; init; }
 
         /// <summary>
-        /// What fsType allows, as a phrase for the Font Report. Bit 9 is the
-        /// one that matters for Section 7.4.
+        /// What fsType allows, as a phrase for the Font Report.
         /// </summary>
-        public string EmbeddingRights => (FsType & 0x000F) switch
+        /// <remarks>
+        /// Decided by <see cref="FontEmbedding.RightsAllow"/>, which is the
+        /// gate that actually controls whether a font is embedded, so the
+        /// report and the embedder cannot disagree about the same font.
+        /// <para>
+        /// They did. Three places read fsType and only <c>RightsAllow</c> read
+        /// it correctly (IA-172). This one tested bit 9 (0x0200) alone and
+        /// called it "Restricted (no embedding)" - 0x0200 means bitmap
+        /// embedding only - while <c>fsType = 0x0002</c>, the foundry
+        /// explicitly forbidding embedding, matched no arm at all and came out
+        /// as the bare "fsType 0x0002". And 0x0006 was reported here as
+        /// "Preview and print" while RightsAllow refused it.
+        /// </para>
+        /// </remarks>
+        public string EmbeddingRights => FsType switch
         {
-            _ when (FsType & 0x0200) != 0 => "Restricted (no embedding)",
-            0 => "Installable",
-            var _ when (FsType & 0x0008) != 0 => "Editable",
-            var _ when (FsType & 0x0004) != 0 => "Preview and print",
+            _ when (FsType & 0x0002) != 0 => "Restricted (no embedding)",
+            _ when (FsType & 0x0200) != 0 => "Bitmap embedding only",
+            _ when (FsType & 0x000F) == 0 => "Installable",
+            _ when (FsType & 0x0008) != 0 => "Editable",
+            _ when (FsType & 0x0004) != 0 => "Preview and print",
             _ => $"fsType 0x{FsType:X4}",
         };
+
+        /// <summary>
+        /// Whether this font may be embedded in a saved document, by the one
+        /// rule the embedder uses.
+        /// </summary>
+        public bool MayBeEmbedded => FontEmbedding.RightsAllow(FsType);
     }
 
     /// <summary>
@@ -300,7 +320,12 @@ public static class FontInspector
             var record = span[(4 + (i * 8))..];
             var offset = BinaryPrimitives.ReadUInt32BigEndian(record[4..]);
 
-            if (offset + 4 > (uint)cmap.Length)
+            // Widened before adding. offset is a uint read straight from the
+            // font, so for a value near uint.MaxValue "offset + 4" wrapped
+            // round to a small number, the check passed, and (int)offset below
+            // was negative - the bounds check let through exactly the value it
+            // existed to stop.
+            if ((long)offset + 4 > cmap.Length)
             {
                 continue;
             }

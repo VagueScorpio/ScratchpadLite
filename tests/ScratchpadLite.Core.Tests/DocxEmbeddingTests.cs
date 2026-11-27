@@ -123,6 +123,12 @@ public class DocxEmbeddingTests(ITestOutputHelper output)
         var wrong = DocxFontEmbedder.Deobfuscate(scrambled, Guid.NewGuid());
 
         Assert.NotEqual(Font(), wrong);
+
+        // "Not a font", which is what the name claims. NotEqual alone is
+        // satisfied by one changed byte, and what the reader depends on is that
+        // a mis-keyed part is refused rather than handed to a decoder
+        // (IA-119).
+        Assert.ThrowsAny<Exception>(() => FontInspector.Read(wrong));
     }
 
     [Fact]
@@ -364,4 +370,113 @@ public class DocxEmbeddingTests(ITestOutputHelper output)
         Assert.Equal("hello", Assert.IsType<IrParagraph>(result.Document.Blocks[0]).Inlines
             .OfType<TextRun>().Single().Text);
     }
+
+    // --- IA-199, the read path's size guards -------------------------------
+
+    /// <summary>
+    /// An embedded font part larger than <see cref="Limits.MaxDecodedFontBytes"/>
+    /// is refused. The report asked for this test and said it would fail: the
+    /// only size check on an embedded font in a <c>.docx</c> sat behind
+    /// <c>if (stream.CanSeek)</c>, and an OpenXML part stream reports
+    /// <c>CanSeek</c> false every time, so it never ran. The guard was moved
+    /// onto the read itself in this version's first pass; this is the test
+    /// that holds it there.
+    /// </summary>
+    /// <remarks>
+    /// The part is 99 MB of zeros with 1 MB of noise in front of it, which is
+    /// deliberate and not arbitrary. All zeros would compress about 1000:1
+    /// and <see cref="Limits.CheckZip"/> would refuse it as a zip bomb first -
+    /// a refusal, but of a different guard, and the test would pass while
+    /// proving nothing about this one. The noise brings the ratio under
+    /// <see cref="Limits.MaxCompressionRatio"/> so the archive is accepted and
+    /// the part reaches the reader, while the archive in memory stays about a
+    /// megabyte.
+    /// </remarks>
+    [Fact]
+    public void AnOversizeEmbeddedFontPartIsRefused()
+    {
+        using var file = Save(new EmbeddedFont("Nimbus Roman", FontFace.Regular, Font()));
+
+        Replace(file, ".odttf", Limits.MaxDecodedFontBytes + 1);
+
+        file.Position = 0;
+        var result = Format.Read(file, "test.docx", CancellationToken.None);
+
+        // The reader declines the font and keeps the document, which is the
+        // behaviour its two neighbouring tamper tests assert as well.
+        Assert.Empty(result.EmbeddedFonts);
+        Assert.Contains(
+            result.Warnings,
+            w => w.Contains("limit", StringComparison.Ordinal)
+                 || w.Contains("larger", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// And an image part over <see cref="Limits.MaxImageBytes"/>. The 64 MB
+    /// cap the suite did test was <c>ImageSupport.MaxImageBytes</c>, on the
+    /// editor's insert-from-file path - nothing covered bytes arriving from
+    /// inside a document, which is the hostile direction.
+    /// </summary>
+    [Fact]
+    public void AnOversizeImagePartIsRefused()
+    {
+        using var file = new MemoryStream();
+        Format.Write(
+            new SpDocument(
+                [new IrParagraph { Inlines = [new ImageRun(Png(), "image/png", 10, 10)] }],
+                new Dictionary<string, string>(),
+                new PageSetup(),
+                new HashSet<string>()),
+            file,
+            "test.docx",
+            CancellationToken.None,
+            new WriteOptions([]));
+
+        Replace(file, ".png", Limits.MaxImageBytes + 1);
+
+        file.Position = 0;
+        var result = Format.Read(file, "test.docx", CancellationToken.None);
+
+        // A warning and no picture, not an exception: the reader treats an
+        // unreadable image the way it treats an unreadable font, which is to
+        // keep the text. Asserting a throw here would have been asserting a
+        // behaviour the reader deliberately does not have.
+        Assert.Contains(
+            result.Warnings,
+            w => w.Contains("could not be read", StringComparison.Ordinal));
+        Assert.Empty(
+            result.Document.Blocks
+                .OfType<IrParagraph>()
+                .SelectMany(p => p.Inlines)
+                .OfType<ImageRun>());
+    }
+
+    /// <summary>
+    /// Replaces the first entry whose name ends in <paramref name="suffix"/>
+    /// with <paramref name="length"/> bytes that compress badly enough to get
+    /// past the zip-bomb ratio.
+    /// </summary>
+    private static void Replace(MemoryStream file, string suffix, long length)
+    {
+        file.Position = 0;
+
+        using var zip = new ZipArchive(file, ZipArchiveMode.Update, leaveOpen: true);
+        var entry = zip.Entries.First(e => e.FullName.EndsWith(suffix, StringComparison.Ordinal));
+
+        using var stream = entry.Open();
+        stream.SetLength(0);
+
+        var noise = new byte[1024 * 1024];
+        System.Random.Shared.NextBytes(noise);
+        stream.Write(noise);
+
+        var zeros = new byte[1024 * 1024];
+        for (var written = noise.LongLength; written < length; written += zeros.Length)
+        {
+            stream.Write(zeros, 0, (int)Math.Min(zeros.Length, length - written));
+        }
+    }
+
+    /// <summary>The smallest valid PNG, so the writer has an image to embed.</summary>
+    private static byte[] Png() => ScratchpadLite.Tests.Shared.Ir.MinimalPng();
 }

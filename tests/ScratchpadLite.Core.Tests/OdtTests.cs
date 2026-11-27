@@ -607,8 +607,33 @@ public class OdtTests(ITestOutputHelper output)
     {
         using var notAnOdt = new MemoryStream("this is not a zip at all"u8.ToArray());
 
-        Assert.ThrowsAny<Exception>(
+        AssertRefusedNotCrashed(
             () => Format.Read(notAnOdt, "broken.odt", CancellationToken.None));
+    }
+
+    /// <summary>
+    /// The call fails in a way the open path can explain, rather than in any
+    /// way at all (audit IA-052).
+    /// </summary>
+    /// <remarks>
+    /// These tests used ThrowsAny&lt;Exception&gt;, which a
+    /// NullReferenceException satisfies just as well as a refusal - so a test
+    /// named "refused rather than crashing" passed when the reader crashed.
+    /// The set below is the one DocumentIo.Explain actually handles, so
+    /// anything outside it reaches the user as "could not be opened" with no
+    /// reason, or not at all.
+    /// </remarks>
+    private static void AssertRefusedNotCrashed(Action read)
+    {
+        var refusal = Assert.ThrowsAny<Exception>(read);
+
+        Assert.True(
+            refusal is InvalidDataException
+                or System.IO.FileFormatException
+                or ScratchpadLite.Core.Formats.ContentRefusedException
+                or System.Xml.XmlException,
+            $"refused with {refusal.GetType().Name}, which the open path does not explain: "
+            + refusal.Message);
     }
 
     [Fact]
@@ -624,7 +649,7 @@ public class OdtTests(ITestOutputHelper output)
 
         file.Position = 0;
 
-        Assert.ThrowsAny<Exception>(() => Format.Read(file, "broken.odt", CancellationToken.None));
+        AssertRefusedNotCrashed(() => Format.Read(file, "broken.odt", CancellationToken.None));
     }
 
     // --- helpers ------------------------------------------------------------
@@ -684,4 +709,283 @@ public class OdtTests(ITestOutputHelper output)
         return file;
     }
 
+}
+
+/// <summary>
+/// The page geometry other readers actually consult (audit IA-022).
+/// </summary>
+/// <remarks>
+/// The writer emitted a style:page-layout and nothing that referred to it. ODF
+/// applies page size and margins through a master page, so every reader but
+/// this one fell back to its own default: A4 landscape with custom margins
+/// came back as Letter portrait in LibreOffice. This program's own reader looks
+/// the layout up directly, which is exactly why the round-trip tests were happy
+/// - they proved only that it agreed with itself.
+/// </remarks>
+public class OdtMasterPageTests
+{
+    private const string OfficeNs = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
+    private const string StyleNs = "urn:oasis:names:tc:opendocument:xmlns:style:1.0";
+
+    [Fact]
+    public void TheWrittenPageLayoutIsReferencedByAMasterPage()
+    {
+        var document = new SpDocument(
+            [new Paragraph { Inlines = [new TextRun("page setup", new CharStyle())] }],
+            new Dictionary<string, string>(),
+            new PageSetup("A4", Landscape: true, 36, 36, 36, 36),
+            new HashSet<string>());
+
+        var format = new OdtFormat { Styles = StyleSheet.Default };
+
+        using var written = new MemoryStream();
+        format.Write(document, written, "test.odt", CancellationToken.None);
+        written.Position = 0;
+
+        using var zip = new ZipArchive(written, ZipArchiveMode.Read);
+        using var entry = zip.GetEntry("styles.xml")!.Open();
+
+        var styles = XDocument.Load(entry);
+
+        var layouts = styles.Descendants(XName.Get("page-layout", StyleNs))
+            .Select(e => e.Attribute(XName.Get("name", StyleNs))?.Value)
+            .Where(name => name is not null)
+            .ToList();
+
+        Assert.NotEmpty(layouts);
+
+        var masters = styles.Descendants(XName.Get("master-page", StyleNs)).ToList();
+
+        Assert.NotEmpty(masters);
+
+        // Every master page has to point at a layout that is really there, and
+        // at least one layout has to be pointed at - otherwise the geometry is
+        // written and orphaned, which is the defect.
+        var referenced = masters
+            .Select(m => m.Attribute(XName.Get("page-layout-name", StyleNs))?.Value)
+            .Where(name => name is not null)
+            .ToList();
+
+        Assert.NotEmpty(referenced);
+
+        foreach (var name in referenced)
+        {
+            Assert.Contains(name, layouts);
+        }
+
+        // master-styles has to be a real part of the document, not loose.
+        Assert.NotEmpty(styles.Descendants(XName.Get("master-styles", OfficeNs)));
+    }
+}
+
+/// <summary>
+/// The ODT reader against documents it did not write (audit IA-056, IA-003).
+/// </summary>
+/// <remarks>
+/// Every other test for this reader round-trips through this program's own
+/// writer, which - as CLAUDE.md puts it - "only proves this program agrees with
+/// itself". These packages are written by hand, so the expected answer comes
+/// from the ODF specification rather than from the writer. The nested-table
+/// case is the one that mattered: the reader collected rows with Descendants
+/// instead of Elements, so a nested table's rows became the outer table's too
+/// and the work was exponential in depth. 736 bytes produced 16,777,215 rows
+/// and 8,388,608 copies of one paragraph. A round trip could not see it,
+/// because the writer never produces the shape that triggers it.
+/// </remarks>
+public class OdtHandWrittenTests
+{
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(8)]
+    [InlineData(12)]
+    public void NestedTablesReadAsOneRowPerLevel(int levels)
+    {
+        using var file = Package(NestedTables(levels));
+
+        var format = new OdtFormat { Styles = StyleSheet.Default };
+        var document = format.Read(file, "nested.odt", CancellationToken.None).Document;
+
+        // One table, one row, one cell, at every level - and exactly one
+        // "LEAF" in the whole document however deep it goes.
+        var table = Assert.IsType<Table>(Assert.Single(document.Blocks));
+
+        var depth = 0;
+        var current = table;
+
+        while (true)
+        {
+            depth++;
+
+            Assert.Single(current.Rows);
+            Assert.Single(current.Rows[0]);
+
+            var blocks = current.Rows[0][0].Blocks;
+
+            if (blocks.Count == 1 && blocks[0] is Table inner)
+            {
+                current = inner;
+                continue;
+            }
+
+            break;
+        }
+
+        Assert.Equal(levels, depth);
+        Assert.Equal(1, CountLeaves(document.Blocks));
+    }
+
+    /// <summary>
+    /// The reader's own recursion is bounded, not just the IR walkers
+    /// downstream of it.
+    /// </summary>
+    /// <remarks>
+    /// Limits.CheckDepth runs where a file becomes IR, which is after this
+    /// reader has recursed, so it could not protect the reader. 20,000 nested
+    /// text:span elements - a few hundred bytes after deflate - overflowed the
+    /// stack inside ReadInlines/ReadInlineElement, and a
+    /// StackOverflowException cannot be caught: the handlers never ran and the
+    /// process died with every other tab's unsaved work.
+    /// <para>
+    /// 20,000 is five times past where the measured deaths began, so a test
+    /// that reaches this assertion has also proved the checker itself survives
+    /// what it catches.
+    /// </para>
+    /// </remarks>
+    [Theory]
+    [InlineData(20000)]
+    [InlineData(500)]
+    public void ADeeplyNestedSpanIsRefusedRatherThanCrashing(int levels)
+    {
+        using var file = Package(NestedSpans(levels));
+
+        var format = new OdtFormat { Styles = StyleSheet.Default };
+
+        var refused = Assert.Throws<ScratchpadLite.Core.Formats.DocumentTooDeepException>(
+            () => format.Read(file, "deep.odt", CancellationToken.None));
+
+        Assert.Contains(
+            ScratchpadLite.Core.Formats.Limits.MaxBlockDepth.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            refused.Message,
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// And the limit does not refuse a document anybody could really write.
+    /// </summary>
+    [Fact]
+    public void NestingWellInsideTheLimitStillReads()
+    {
+        using var file = Package(NestedSpans(20));
+
+        var format = new OdtFormat { Styles = StyleSheet.Default };
+        var document = format.Read(file, "shallow.odt", CancellationToken.None).Document;
+
+        Assert.Equal(1, CountLeaves(document.Blocks));
+    }
+
+    /// <summary>k levels of nested text:span around one word, in one paragraph.</summary>
+    private static string NestedSpans(int levels)
+    {
+        var text = new System.Text.StringBuilder("<text:p>");
+
+        for (var i = 0; i < levels; i++)
+        {
+            text.Append("<text:span>");
+        }
+
+        text.Append("LEAF");
+
+        for (var i = 0; i < levels; i++)
+        {
+            text.Append("</text:span>");
+        }
+
+        return text.Append("</text:p>").ToString();
+    }
+
+    private static int CountLeaves(IReadOnlyList<Block> blocks)
+    {
+        var total = 0;
+
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case Paragraph paragraph:
+                    total += paragraph.Inlines
+                        .OfType<TextRun>()
+                        .Count(r => r.Text.Contains("LEAF", StringComparison.Ordinal));
+                    break;
+
+                case Table table:
+                    foreach (var row in table.Rows)
+                    {
+                        foreach (var cell in row)
+                        {
+                            total += CountLeaves(cell.Blocks);
+                        }
+                    }
+
+                    break;
+
+                default:
+                    break;
+            }
+        }
+
+        return total;
+    }
+
+    /// <summary>k levels of nested single-cell tables around one paragraph.</summary>
+    private static string NestedTables(int levels)
+    {
+        var body = "<text:p>LEAF</text:p>";
+
+        for (var i = 0; i < levels; i++)
+        {
+            body =
+                $"<table:table table:name=\"T{i}\">"
+                + "<table:table-row><table:table-cell>"
+                + body
+                + "</table:table-cell></table:table-row>"
+                + "</table:table>";
+        }
+
+        return body;
+    }
+
+    /// <summary>A minimal, valid .odt around the given body XML.</summary>
+    private static MemoryStream Package(string body)
+    {
+        const string ContentTemplate =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            + "<office:document-content"
+            + " xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\""
+            + " xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\""
+            + " xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\""
+            + " office:version=\"1.3\">"
+            + "<office:body><office:text>{0}</office:text></office:body>"
+            + "</office:document-content>";
+
+        var file = new MemoryStream();
+
+        using (var zip = new ZipArchive(file, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            // mimetype first and uncompressed, as ODF requires.
+            using (var mime = new StreamWriter(
+                       zip.CreateEntry("mimetype", CompressionLevel.NoCompression).Open()))
+            {
+                mime.Write("application/vnd.oasis.opendocument.text");
+            }
+
+            using var content = new StreamWriter(zip.CreateEntry("content.xml").Open());
+            content.Write(string.Format(
+                System.Globalization.CultureInfo.InvariantCulture, ContentTemplate, body));
+        }
+
+        file.Position = 0;
+
+        return file;
+    }
 }

@@ -29,6 +29,11 @@ public partial class SizePicker : UserControl
     /// </summary>
     internal void Show(double? sizePt)
     {
+        // Remembered so Escape can put it back. A null is a real answer here -
+        // the selection spans several sizes - so restoring null blanks the box,
+        // which is right in that case and only that case.
+        _shown = sizePt;
+
         _suppress = true;
         try
         {
@@ -40,6 +45,9 @@ public partial class SizePicker : UserControl
             _suppress = false;
         }
     }
+
+    /// <summary>The size the box was last told to display.</summary>
+    private double? _shown;
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -60,7 +68,12 @@ public partial class SizePicker : UserControl
         {
             // Escape puts the box back to the real size rather than leaving a
             // half-typed number sitting there.
-            Box.Text = string.Empty;
+            //
+            // It used to blank the box instead, which is the opposite of what
+            // that sentence says: abandoning a half-typed size left the
+            // toolbar claiming the text had no size at all. FontPicker's
+            // Escape has always restored its own shown value; this is the same.
+            Show(_shown);
             e.Handled = true;
         }
     }

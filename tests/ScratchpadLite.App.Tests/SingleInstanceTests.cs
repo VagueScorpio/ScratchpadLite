@@ -97,7 +97,7 @@ public class SingleInstanceTests : IDisposable
 
         // StartListening marshals onto Application.Current.Dispatcher, which is
         // the host's: without an Application there is nowhere to deliver to.
-        AppHost.Run(() => SingleInstance.StartListening(files => delivered.TrySetResult(files)));
+        AppHost.Run(() => SingleInstance.StartListening(batch => delivered.TrySetResult(batch.Files)));
 
         Assert.True(SingleInstance.ForwardFiles([@"C:\work\one.docx", @"C:\work\two.md"]));
 
@@ -111,6 +111,35 @@ public class SingleInstanceTests : IDisposable
         Assert.Equal(@"C:\work\two.md", files[1]);
     }
 
+    /// <summary>
+    /// A path past the 1,024-character cap is still counted, so the receiving
+    /// window can say why nothing opened.
+    /// </summary>
+    /// <remarks>
+    /// The cap is right - this is data from another process - but the line was
+    /// discarded with no <c>else</c>, no log and no effect on the result,
+    /// while the sending copy had already logged success and shut down
+    /// (IA-113). The manifest declares <c>longPathAware</c>, so a path this
+    /// long is reachable by double-clicking a file in a deeply nested folder.
+    /// </remarks>
+    [Fact]
+    public async Task AForwardedPathTooLongToAcceptIsCountedRatherThanDropped()
+    {
+        var delivered = new TaskCompletionSource<SingleInstance.Batch>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        AppHost.Run(() => SingleInstance.StartListening(batch => delivered.TrySetResult(batch)));
+
+        var tooLong = @"C:\" + new string('a', 1100) + ".txt";
+
+        Assert.True(SingleInstance.ForwardFiles([@"C:\work\fine.docx", tooLong]));
+
+        var batch = await delivered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(@"C:\work\fine.docx", Assert.Single(batch.Files));
+        Assert.Equal(1, batch.Dropped);
+    }
+
     [Fact]
     public async Task AnEmptyHandOffStillArrives()
     {
@@ -120,7 +149,7 @@ public class SingleInstanceTests : IDisposable
         var delivered = new TaskCompletionSource<IReadOnlyList<string>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
 
-        AppHost.Run(() => SingleInstance.StartListening(files => delivered.TrySetResult(files)));
+        AppHost.Run(() => SingleInstance.StartListening(batch => delivered.TrySetResult(batch.Files)));
 
         Assert.True(SingleInstance.ForwardFiles([]));
 
@@ -135,7 +164,7 @@ public class SingleInstanceTests : IDisposable
         var delivered = new TaskCompletionSource<IReadOnlyList<string>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
 
-        AppHost.Run(() => SingleInstance.StartListening(files => delivered.TrySetResult(files)));
+        AppHost.Run(() => SingleInstance.StartListening(batch => delivered.TrySetResult(batch.Files)));
 
         Assert.True(SingleInstance.ForwardFiles(["notes.txt"]));
 
@@ -155,16 +184,32 @@ public class SingleInstanceTests : IDisposable
 
         Assert.False(SingleInstance.ForwardFiles([@"C:\work\nowhere.docx"]));
 
+        // Six seconds, not twenty. Section 6.15 asks for about three, and a
+        // test named after that budget which passes at 19.9 s would go on
+        // passing through a six-fold regression (IA-116). Twice the budget
+        // leaves room for a loaded machine without leaving room for a defect.
         Assert.True(
-            clock.Elapsed < TimeSpan.FromSeconds(20),
+            clock.Elapsed < TimeSpan.FromSeconds(6),
             $"giving up took {clock.Elapsed.TotalSeconds:F1} s; Section 6.15 asks for about three");
     }
 
+    /// <remarks>
+    /// Reads the thread now (IA-195). This was two calls and no assertion, so
+    /// "harmless" was a claim about state that nothing looked at - and a
+    /// second listener, two threads racing for one pipe name, is exactly the
+    /// bug the early return in <c>StartListening</c> exists to prevent.
+    /// </remarks>
     [Fact]
     public void StartListeningTwiceIsHarmless() =>
         AppHost.Run(() =>
         {
             SingleInstance.StartListening(_ => { });
+
+            var first = SingleInstance.ListenerThreadId;
+            Assert.NotNull(first);
+
             SingleInstance.StartListening(_ => { });
+
+            Assert.Equal(first, SingleInstance.ListenerThreadId);
         });
 }

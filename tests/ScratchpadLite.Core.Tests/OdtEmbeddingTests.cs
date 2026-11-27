@@ -258,5 +258,18 @@ public class OdtEmbeddingTests
         // comes back - but by its own path, not by the planted one.
         Assert.All(result.EmbeddedFonts, f => Assert.Equal("Nimbus Roman", f.Family));
         Assert.DoesNotContain(result.EmbeddedFonts, f => f.Bytes.Length == 0);
+
+        // The bytes have to be EXACTLY the ones that went in (audit IA-053).
+        //
+        // The two assertions above are what this test used to rest on, and a
+        // traversal that really did read C:\Windows\Fonts\arial.ttf satisfies
+        // both of them: the family name comes from styles.xml either way, and
+        // arial.ttf is not empty. So the test could not fail for the reason it
+        // exists. Comparing the content is machine-independent and does not
+        // depend on what fonts this PC happens to have - Font() is generated
+        // from a fixed seed - and no file outside the package can match it.
+        var expected = Font();
+
+        Assert.All(result.EmbeddedFonts, f => Assert.Equal(expected, f.Bytes));
     }
 }

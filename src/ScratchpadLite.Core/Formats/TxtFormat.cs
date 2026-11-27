@@ -58,6 +58,17 @@ public sealed class TxtFormat : IFormatHandler
     /// <summary>What the file's own line endings were, so a save can keep them.</summary>
     public const string LineEndingKey = "txt.lineEnding";
 
+    /// <summary>
+    /// Whether the file's last line was terminated, so a save can keep it.
+    /// A .txt holding exactly one newline is one empty, terminated line; the
+    /// trailing-blank-paragraph trim below correctly drops the paragraph that
+    /// newline implies, and without this the character itself went with it and
+    /// the file saved back empty (IA-073). A document with no such entry - a
+    /// new one, or one converted from another format - keeps the old
+    /// behaviour of no trailing separator.
+    /// </summary>
+    public const string FinalNewlineKey = "txt.finalNewline";
+
     /// <summary>What encoding the file was read as, so a save can keep it.</summary>
     public const string EncodingKey = "txt.encoding";
 
@@ -65,19 +76,48 @@ public sealed class TxtFormat : IFormatHandler
     {
         ArgumentNullException.ThrowIfNull(input);
 
-        using var buffer = new MemoryStream();
+        // Pre-sized when the stream will say how long it is, so the copy does
+        // not grow by doubling - which peaked at twice the file on its own,
+        // before the string and the per-paragraph substrings on top.
+        using var buffer = input.CanSeek && input.Length is > 0 and <= int.MaxValue
+            ? new MemoryStream((int)input.Length)
+            : new MemoryStream();
+
         input.CopyTo(buffer);
+
+        // The cast below is to int, and this is the only thing standing between
+        // it and a negative length. Callers inside the app pass through
+        // Limits.CheckFileSize first, which caps a document at 200 MB - but
+        // this method is public and does not get to assume that.
+        if (buffer.Length > int.MaxValue)
+        {
+            throw new FileTooLargeException(
+                "this text file is larger than 2 GB, which is past what can be read in one piece");
+        }
 
         var bytes = buffer.GetBuffer().AsSpan(0, (int)buffer.Length);
         var (text, encoding) = Decode(bytes);
+
+        // Recorded so saving the file back keeps the BOM it arrived with.
+        // Encoding.UTF8.WebName is "utf-8" whether or not there was one, so the
+        // fact was being thrown away here - which is why the BOM branch in
+        // Write could never run.
+        var hadUtf8Bom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
         var ending = DetectLineEnding(text);
 
         var warnings = new List<string>();
         var blocks = new List<Block>();
 
-        // Every line is a paragraph, and Split handles all three endings so a
+        // Every line is a paragraph, and this handles all three endings so a
         // file with mixed endings - which happens - still reads correctly.
-        foreach (var line in text.ReplaceLineEndings("\n").Split('\n'))
+        //
+        // Deliberately NOT ReplaceLineEndings. That also replaces the form
+        // feed, NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR, so a .txt
+        // containing any of them had those characters turned into paragraph
+        // breaks and then written back as CRLF - the character was gone for
+        // good. A form feed is the conventional page separator in plain text,
+        // so this is not a hypothetical file.
+        foreach (var line in SplitLines(text))
         {
             ct.ThrowIfCancellationRequested();
 
@@ -94,7 +134,11 @@ public sealed class TxtFormat : IFormatHandler
             blocks.RemoveAt(blocks.Count - 1);
         }
 
-        if (encoding == Ansi.Value)
+        // Comparing against Ansi.Value forced the Lazy<Encoding> - and the
+        // RegisterProvider call inside it - on every .txt read, including the
+        // pure UTF-8 ones the laziness exists to spare (IA-073). The code page
+        // answers the same question without constructing anything.
+        if (encoding.CodePage is 1252 or 28591)
         {
             warnings.Add(
                 "This file is not UTF-8, so it was read as Windows-1252. "
@@ -104,7 +148,8 @@ public sealed class TxtFormat : IFormatHandler
         var meta = new Dictionary<string, string>
         {
             [LineEndingKey] = ending,
-            [EncodingKey] = encoding.WebName,
+            [EncodingKey] = hadUtf8Bom ? "utf-8-bom" : encoding.WebName,
+            [FinalNewlineKey] = text.Length > 0 && text[^1] is '\n' or '\r' ? "1" : "0",
         };
 
         return new ReadResult(
@@ -128,16 +173,18 @@ public sealed class TxtFormat : IFormatHandler
             ? stored
             : "\r\n";
 
-        var withBom = doc.Meta.TryGetValue(EncodingKey, out var name)
-                      && name.Equals("utf-8-bom", StringComparison.OrdinalIgnoreCase);
+        doc.Meta.TryGetValue(EncodingKey, out var name);
 
-        using var writer = new StreamWriter(
-            output,
-            new UTF8Encoding(encoderShouldEmitUTF8Identifier: withBom),
-            leaveOpen: true)
-        {
-            NewLine = ending,
-        };
+        // A file that arrived with a BOM keeps it and one that arrived without
+        // stays without; the setting decides only for a document that has no
+        // encoding of its own, which is a new one.
+        var withBom = name is not null
+            ? name.Equals("utf-8-bom", StringComparison.OrdinalIgnoreCase)
+            : options?.TxtWriteBom ?? false;
+
+        // No NewLine = ending here: every separator below is written by hand,
+        // WriteLine is never called, and the assignment was dead (IA-073).
+        using var writer = new StreamWriter(output, EncodingFor(name, withBom), leaveOpen: true);
 
         var lines = new List<string>();
         Flatten(doc.Blocks, lines, ct);
@@ -150,6 +197,13 @@ public sealed class TxtFormat : IFormatHandler
             }
 
             writer.Write(lines[i]);
+        }
+
+        // A file that arrived with its last line terminated keeps that
+        // terminator. See FinalNewlineKey.
+        if (doc.Meta.TryGetValue(FinalNewlineKey, out var final) && final == "1")
+        {
+            writer.Write(ending);
         }
 
         writer.Flush();
@@ -176,6 +230,19 @@ public sealed class TxtFormat : IFormatHandler
                     if (paragraph.List is { } list)
                     {
                         var indent = new string(' ', list.Level * 2);
+
+                        // Coming back out to a shallower level starts the
+                        // deeper one over. The counters were only ever cleared
+                        // wholesale, when a non-list block appeared, so
+                        // 1./2. at level 0, 1./2. at level 1, 3. at level 0
+                        // and then a second sublist numbered that sublist
+                        // 3./4. (IA-131). Word, Markdown and the editor all
+                        // restart it. Done for bullets too, since a bulleted
+                        // level in between does not continue a number either.
+                        foreach (var deeper in numbers.Keys.Where(level => level > list.Level).ToArray())
+                        {
+                            numbers.Remove(deeper);
+                        }
 
                         if (list.Kind == ListKind.Bullet)
                         {
@@ -211,7 +278,7 @@ public sealed class TxtFormat : IFormatHandler
                         // spreadsheet as columns.
                         lines.Add(string.Join(
                             '\t',
-                            row.Select(cell => Flatten(cell.Blocks).Replace('\t', ' '))));
+                            row.Select(cell => Flatten(cell.Blocks, ct).Replace('\t', ' '))));
                     }
 
                     break;
@@ -224,10 +291,15 @@ public sealed class TxtFormat : IFormatHandler
         }
     }
 
-    private static string Flatten(IReadOnlyList<Block> blocks)
+    /// <remarks>
+    /// Takes the caller's token. It used to pass CancellationToken.None, so
+    /// flattening a long table inside a cancelled save could not be
+    /// interrupted (IA-073).
+    /// </remarks>
+    private static string Flatten(IReadOnlyList<Block> blocks, CancellationToken ct)
     {
         var lines = new List<string>();
-        Flatten(blocks, lines, CancellationToken.None);
+        Flatten(blocks, lines, ct);
 
         return string.Join(" ", lines);
     }
@@ -300,6 +372,43 @@ public sealed class TxtFormat : IFormatHandler
     }
 
     /// <summary>The line ending the text mostly uses.</summary>
+    /// <summary>
+    /// The encoding to write with, from the one the file arrived in.
+    /// </summary>
+    /// <remarks>
+    /// A UTF-16 file used to be read correctly, have its encoding recorded in
+    /// the document's metadata, and then be written back as UTF-8 regardless -
+    /// so opening and saving silently changed the file's format, and anything
+    /// else reading it by its declared encoding saw mojibake. It is kept now.
+    /// <para>
+    /// Windows-1252 is deliberately NOT kept. A file read as 1252 was a guess
+    /// in the first place - the reader says so in a warning - and writing back
+    /// as 1252 would drop any character the user has since typed that 1252
+    /// cannot hold. Upgrading those to UTF-8 loses nothing, so that stays as
+    /// it was.
+    /// </para>
+    /// </remarks>
+    private static Encoding EncodingFor(string? recorded, bool withBom) =>
+        recorded switch
+        {
+            "utf-16" => new UnicodeEncoding(bigEndian: false, byteOrderMark: true),
+            "utf-16BE" => new UnicodeEncoding(bigEndian: true, byteOrderMark: true),
+            _ => new UTF8Encoding(encoderShouldEmitUTF8Identifier: withBom),
+        };
+
+    /// <summary>
+    /// Splits on the three endings a text file actually uses - CRLF, LF and a
+    /// lone CR - and on nothing else.
+    /// </summary>
+    internal static string[] SplitLines(string text)
+    {
+        var normalized = text
+            .Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace('\r', '\n');
+
+        return normalized.Split('\n');
+    }
+
     internal static string DetectLineEnding(string text)
     {
         var crlf = 0;

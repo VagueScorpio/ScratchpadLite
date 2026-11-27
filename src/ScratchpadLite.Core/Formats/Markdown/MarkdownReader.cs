@@ -200,7 +200,15 @@ internal static class MarkdownReader
     }
 
     private static int StartOf(MdList list) =>
-        list.IsOrdered && int.TryParse(list.OrderedStart, out var start) && start > 0 ? start : 1;
+        list.IsOrdered
+        && int.TryParse(
+            list.OrderedStart,
+            System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out var start)
+        && start > 0
+            ? start
+            : 1;
 
     /// <summary>
     /// A fenced or indented code block: one Code paragraph per line, so the
@@ -310,9 +318,11 @@ internal static class MarkdownReader
                     inlines.Add(new TextRun(" ", style));
                     break;
 
-                case HtmlInline html:
+                // The element itself is not needed: the warning is the whole
+                // response, and binding it only to discard it read as if
+                // something more were planned (IA-105).
+                case HtmlInline:
                     Warn(context, "Some raw HTML in this file was left out.");
-                    _ = html;
                     break;
 
                 case ContainerInline nested:
@@ -374,7 +384,11 @@ internal static class MarkdownReader
 
         try
         {
-            Limits.CheckFileSize(path, Limits.MaxFontFileBytes);
+            // The IMAGE cap, not the font one. This read used
+            // Limits.MaxFontFileBytes - the right order of magnitude by
+            // accident, and a constant that says nothing about pictures
+            // (IA-184 batch note).
+            Limits.CheckFileSize(path, Limits.MaxImageBytes);
 
             var bytes = File.ReadAllBytes(path);
 
@@ -382,7 +396,7 @@ internal static class MarkdownReader
             // size and the editor can be used to change it.
             inlines.Add(new ImageRun(bytes, MimeFor(path), 0, 0, alt));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FileTooLargeException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ContentRefusedException)
         {
             Log.Warn($"an image beside a Markdown file could not be read: {ex.Message}");
             Warn(context, "Some images could not be read.");
@@ -417,7 +431,28 @@ internal static class MarkdownReader
             var full = Path.GetFullPath(Path.Combine(folder, cleaned));
             var root = Path.GetFullPath(folder);
 
-            return full.StartsWith(root, StringComparison.OrdinalIgnoreCase) ? full : null;
+            // Compared as a path, not as a string prefix. The old test was
+            // full.StartsWith(root), and root carries no trailing separator,
+            // so any sibling folder whose NAME starts with this one's passed:
+            // for a document in C:\docs\notes, ![](..\notes-private\secret.png)
+            // resolved to C:\docs\notes-private\secret.png, which starts with
+            // C:\docs\notes and was accepted (IA-184). The file was then read
+            // and its bytes embedded in the open document, so a .md someone
+            // sends could pull a file from outside its own folder into a
+            // document you might then save or share. The ../../../Windows
+            // example in the remark above was always refused; this case was
+            // not.
+            var relative = Path.GetRelativePath(root, full);
+
+            if (Path.IsPathRooted(relative)
+                || relative == ".."
+                || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                || relative.StartsWith("../", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            return full;
         }
         catch (Exception ex) when (ex is ArgumentException or PathTooLongException or NotSupportedException)
         {

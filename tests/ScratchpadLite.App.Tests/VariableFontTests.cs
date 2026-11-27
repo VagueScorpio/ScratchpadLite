@@ -97,9 +97,27 @@ public class VariableFontTests
         Assert.True(asked.SequenceEqual(nearest), "an undeclared weight should fall back to a declared one");
     }
 
+    /// <remarks>
+    /// Gated now (IA-117). This asserted that Arial has no Light face, which
+    /// is a fact about the font set on the machine running the suite and not
+    /// about this program - and Arial Light is a common enough side effect of
+    /// Office or Creative Cloud that the failure was waiting rather than
+    /// hypothetical. It would also have said nothing about the code. Its two
+    /// neighbours in this file step aside when Bahnschrift is missing; this
+    /// one checked nothing at all, which is the shape CLAUDE.md's rule about
+    /// a test never asserting something about its own machine exists to stop.
+    /// </remarks>
     [StaFact]
     public void AFontWithNoLightFaceFallsBackRatherThanThinningTheLetters()
     {
+        if (!HasNoLightFace("Arial"))
+        {
+            // This machine has Arial Light, so Arial is not a control for
+            // "no Light face" here. Nothing is wrong; there is just nothing
+            // to measure.
+            return;
+        }
+
         // The control. Arial has no Light, so Light and Regular are the same
         // picture - which is what "only the default style" would have looked
         // like for the variable font, and does not.
@@ -108,4 +126,12 @@ public class VariableFontTests
 
         Assert.True(light.SequenceEqual(regular), "Arial has no Light face to show");
     }
+
+    /// <summary>
+    /// Whether this machine's copy of a family declares no Light face - the
+    /// same shape as <see cref="Available"/> above.
+    /// </summary>
+    private static bool HasNoLightFace(string family) =>
+        AppHost.Run(() => !new FontFamily(family).FamilyTypefaces.Any(
+            t => t.Weight.ToOpenTypeWeight() < FontWeights.Normal.ToOpenTypeWeight()));
 }

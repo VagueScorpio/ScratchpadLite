@@ -845,3 +845,44 @@ public class MetricsFileReportingTests : IDisposable
         Assert.Contains("missing", entry.Message, StringComparison.OrdinalIgnoreCase);
     }
 }
+
+/// <summary>
+/// The font cache treats index.json as untrusted (audit IA-163).
+/// </summary>
+/// <remarks>
+/// Cached file names come out of index.json, a file on disk that anything can
+/// edit. Remove guarded against a name with a path in it; TryRead did not, so
+/// a name like <c>..\..\Windows\win.ini</c> was combined onto the cache folder
+/// and read. Nothing useful came of it - arbitrary bytes do not parse as a
+/// font - but one of the two paths had already decided this mattered, and the
+/// asymmetry was the defect.
+/// </remarks>
+public class FontCacheNameTests
+{
+    [Theory]
+    [InlineData(@"..\..\Windows\win.ini")]
+    [InlineData("../../etc/passwd")]
+    [InlineData(@"sub\dir\font.ttf")]
+    [InlineData(@"C:\Windows\Fonts\arial.ttf")]
+    public void ANameWithAPathInItIsNotRead(string name) =>
+        Assert.Null(FontCache.TryRead(name));
+
+    [Fact]
+    public void AnOrdinaryNameThatIsSimplyAbsentIsAlsoNull()
+    {
+        // The guard must not be the only reason a miss returns null, or the
+        // test above would pass for the wrong reason.
+        Assert.Null(FontCache.TryRead("0123456789abcdef0123456789abcdef01234567.ttf"));
+    }
+
+    [Fact]
+    public void ARealCachedFontIsStillReadBack()
+    {
+        // And the guard must not block the normal case.
+        var bytes = new byte[] { 0x00, 0x01, 0x00, 0x00, 1, 2, 3, 4 };
+        var name = FontCache.Store(bytes, ".ttf");
+
+        Assert.False(string.IsNullOrEmpty(name));
+        Assert.Equal(bytes, FontCache.TryRead(name));
+    }
+}

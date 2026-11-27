@@ -1,6 +1,7 @@
 <Window x:Class="ScratchpadLite.App.UI.Dialogs.ParagraphDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:sys="clr-namespace:System;assembly=System.Runtime"
         Title="Paragraph"
         SizeToContent="Height"
         Width="430"
@@ -98,14 +99,31 @@
             <!-- Editable, so any multiple can be typed rather than only the
                  four in the list. "Automatic" is the font's own line height,
                  which is not the same as a multiple of 1. -->
+            <!-- Plain strings, which is what every other editable combo in the
+                 app uses.
+
+                 IA-136 said these had to be strings: that an editable ComboBox
+                 takes its text from the selected item's ToString(), which for a
+                 ComboBoxItem is "System.Windows.Controls.ComboBoxItem:
+                 Automatic", so picking a value with the mouse would put a type
+                 name in the box and OK would refuse the dialog's own offering.
+                 The finding was filed as Suspected and asked to be settled by
+                 trying it.
+
+                 It was settled, and it is NOT a defect: the regression test
+                 that drives SelectedIndex passes with ComboBoxItem children
+                 too, because WPF reads the item's Content rather than its
+                 ToString(). The strings stay because they are simpler and
+                 match the rest of the app, and the test stays because the
+                 selection path had no coverage at all. -->
             <ComboBox x:Name="LineSpacingBox"
                       Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="4"
                       IsEditable="True">
-                <ComboBoxItem Content="Automatic" />
-                <ComboBoxItem Content="1.0" />
-                <ComboBoxItem Content="1.15" />
-                <ComboBoxItem Content="1.5" />
-                <ComboBoxItem Content="2.0" />
+                <sys:String>Automatic</sys:String>
+                <sys:String>1.0</sys:String>
+                <sys:String>1.15</sys:String>
+                <sys:String>1.5</sys:String>
+                <sys:String>2.0</sys:String>
             </ComboBox>
         </Grid>
 

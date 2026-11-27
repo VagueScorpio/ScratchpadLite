@@ -27,6 +27,43 @@ public class FindEngineTests
         Assert.Equal("cat", found[0]);
     }
 
+    /// <summary>
+    /// Matches do not overlap each other (audit IA-035).
+    /// </summary>
+    /// <remarks>
+    /// The scan advanced by one character instead of past the match, so "aa"
+    /// in "aaaa" produced three matches - at 0, 1 and 2 - which overlap. Replace
+    /// All then worked through overlapping ranges, damaging the text around
+    /// them, and returned a count that did not describe what it had done.
+    /// </remarks>
+    [Fact]
+    public void MatchesDoNotOverlapEachOther()
+    {
+        var count = AppHost.Run(() =>
+            FindEngine.All(Paragraphs("aaaa"), new FindEngine.Options("aa")).Count);
+
+        Assert.Equal(2, count);
+    }
+
+    [Theory]
+    [InlineData("aaaa", "aa", "b", 2, "bb")]
+    [InlineData("aa x aa", "aa", "b", 2, "b x b")]
+    [InlineData("cat cat", "cat", "dog", 2, "dog dog")]
+    public void ReplaceAllReportsWhatItActuallyDid(
+        string start, string needle, string replacement, int expectedCount, string expectedText)
+    {
+        var (replaced, text) = AppHost.Run(() =>
+        {
+            var editor = new RichTextBox { Document = Paragraphs(start) };
+            var n = FindEngine.ReplaceAll(editor, new FindEngine.Options(needle), replacement);
+
+            return (n, AllText(editor));
+        });
+
+        Assert.Equal(expectedCount, replaced);
+        Assert.Equal(expectedText, text);
+    }
+
     [Fact]
     public void FindsEveryMatchInDocumentOrder()
     {

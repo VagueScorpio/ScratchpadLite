@@ -40,7 +40,9 @@ public partial class MainWindow
     {
         if (!CanEmbed(path))
         {
-            return WriteOptions.None;
+            // Not WriteOptions.None: a .txt cannot embed a font and still has
+            // a setting of its own to carry.
+            return WriteOptions.None with { TxtWriteBom = _settings.TxtWriteBom };
         }
 
         var plan = FontEmbedding.ForSave(
@@ -57,7 +59,7 @@ public partial class MainWindow
             Log.Info($"embedding {plan.Fonts.Count} font faces in {Path.GetFileName(path)}");
         }
 
-        return new WriteOptions(plan.Fonts);
+        return new WriteOptions(plan.Fonts) { TxtWriteBom = _settings.TxtWriteBom };
     }
 
     /// <summary>

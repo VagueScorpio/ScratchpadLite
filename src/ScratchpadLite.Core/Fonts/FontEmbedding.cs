@@ -157,11 +157,21 @@ public static class FontEmbedding
         ArgumentNullException.ThrowIfNull(used);
 
         var fonts = new List<EmbeddedFont>();
-        var taken = new HashSet<(string Family, FontFace Face)>();
+
+        // Family names are matched without regard to case, as they are
+        // everywhere else that handles them - FontRegistry's own dictionaries
+        // are OrdinalIgnoreCase. These two comparisons were not, and the
+        // document's FontsUsed is an ordinary HashSet<string>, so a run asking
+        // for "calibri" did not match a carried face recorded as "Calibri":
+        // the font silently failed to travel with the document, which is the
+        // one thing embedding exists to do. The same mismatch let the same
+        // family be embedded twice under two spellings.
+        var wanted = new HashSet<string>(used, StringComparer.OrdinalIgnoreCase);
+        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var font in carried)
         {
-            if (used.Contains(font.Family) && taken.Add((font.Family, font.Face)))
+            if (wanted.Contains(font.Family) && taken.Add(Key(font)))
             {
                 fonts.Add(font);
             }
@@ -172,11 +182,11 @@ public static class FontEmbedding
             return new Result(fonts, []);
         }
 
-        var planned = Plan(used, index, read);
+        var planned = Plan(wanted, index, read);
 
         foreach (var font in planned.Fonts)
         {
-            if (taken.Add((font.Family, font.Face)))
+            if (taken.Add(Key(font)))
             {
                 fonts.Add(font);
             }
@@ -190,6 +200,16 @@ public static class FontEmbedding
 
         return new Result(fonts, left);
     }
+
+    /// <summary>
+    /// A family-and-face identity for the duplicate check.
+    /// </summary>
+    /// <remarks>
+    /// One string rather than a tuple, so the set's OrdinalIgnoreCase
+    /// comparer reaches the family name. The separator is a character no font
+    /// family contains.
+    /// </remarks>
+    private static string Key(EmbeddedFont font) => $"{font.Family}\u0000{(int)font.Face}";
 
     /// <summary>
     /// Works out which of the families a document uses can travel with it.

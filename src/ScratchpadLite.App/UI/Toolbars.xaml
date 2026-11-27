@@ -90,7 +90,16 @@
             <Button x:Name="InsertLinkButton" ToolTip="Insert link (Ctrl+K)" Style="{StaticResource IconButton}" Content="&#xE71B;" />
             <Separator />
             <Button x:Name="ClearFormattingButton" ToolTip="Clear formatting (Ctrl+Space)" Style="{StaticResource IconButton}" Content="&#xE75C;" />
-            <ToggleButton x:Name="FormatPainterButton" ToolTip="Format painter (double-click to keep on)" Style="{StaticResource IconToggle}" Content="&#xE7A8;" />
+            <!-- IsThreeState="False", against the IconToggle style's default.
+                 Three states are right for Bold and Italic, where a partly bold
+                 selection is neither on nor off - the painter has no such
+                 middle meaning, and inheriting it made a click cycle
+                 false -> true -> null -> false. So the second click of a
+                 double-click landed on null, the trailing Click handler read
+                 that as "not checked" and called Cancel(): double-clicking the
+                 painter TURNED IT OFF, with a tooltip saying double-click keeps
+                 it on (IA-223). -->
+            <ToggleButton x:Name="FormatPainterButton" ToolTip="Format painter (double-click to keep on)" Style="{StaticResource IconToggle}" IsThreeState="False" Content="&#xE7A8;" />
         </ToolBar>
     </StackPanel>
 </UserControl>

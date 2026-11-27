@@ -94,8 +94,7 @@ internal static class FontRegistry
     /// <summary>Starts the background index load and folder check (after the first frame).</summary>
     internal static void StartBackgroundPreparation()
     {
-        var work = new CancellationTokenSource();
-        _work = work;
+        var work = StartWork();
 
         // Below normal, so preparing 500 fonts cannot make typing stutter.
         var thread = new Thread(() => Run(work.Token))
@@ -116,8 +115,7 @@ internal static class FontRegistry
             return;        // the first pass has not finished; it will pick this up
         }
 
-        var work = new CancellationTokenSource();
-        _work = work;
+        var work = StartWork();
 
         var thread = new Thread(() => CheckFolder(work.Token))
         {
@@ -127,6 +125,32 @@ internal static class FontRegistry
         };
 
         thread.Start();
+    }
+
+    /// <summary>
+    /// Takes over as the current preparation pass, telling whatever was running
+    /// before to stop.
+    /// </summary>
+    /// <remarks>
+    /// Both callers used to assign <c>_work</c> straight over the top, which
+    /// left the previous thread running: Tools, Reload Fonts during the first
+    /// pass, or the folder watcher firing twice, put two passes on one
+    /// unsynchronised index, each rewriting it and each saving it.
+    /// <para>
+    /// Cancelled but deliberately NOT disposed. The thread being cancelled is
+    /// still reading its token, and a disposed source makes that an
+    /// ObjectDisposedException on a background thread - trading a race for a
+    /// crash. The sources are a handful per session and go with the process.
+    /// </para>
+    /// </remarks>
+    private static CancellationTokenSource StartWork()
+    {
+        var work = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _work, work);
+
+        previous?.Cancel();
+
+        return work;
     }
 
     internal static void Stop()
@@ -142,6 +166,15 @@ internal static class FontRegistry
         try
         {
             LoadIndexAndRegister(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown, or a second font-folder change superseding this pass.
+            // This used to fall into the catch below, so closing the program
+            // during the font pass wrote "the font index could not be loaded"
+            // to the log as an error - the one line a user looking for a real
+            // fault would stop at (IA-115).
+            Log.Debug("the font pass was cancelled");
         }
         catch (Exception ex)
         {
@@ -404,17 +437,40 @@ internal static class FontRegistry
 
             if (WindowsFamilies().Contains(name))
             {
-                return new FontFamily(name);
+                return Installed(name);
             }
 
             if (Substitutions.Resolve(name, Available()) is { } substitute)
             {
-                return new FontFamily(substitute);
+                return Installed(substitute);
             }
         }
 
-        return new FontFamily(DefaultFamily);
+        return Installed(DefaultFamily);
     }
+
+    /// <summary>
+    /// A <see cref="FontFamily"/> for an installed font, kept rather than
+    /// rebuilt.
+    /// </summary>
+    /// <remarks>
+    /// <c>FlowBuilder</c> calls <see cref="Resolve"/> once per run, so opening
+    /// a document with ten thousand runs allocated ten thousand
+    /// <c>FontFamily</c> objects for what is almost always the same handful of
+    /// names (IA-115). A <c>FontFamily</c> is immutable once constructed and
+    /// is safe to share across the two or three families a document uses.
+    /// <para>
+    /// Not a cache of everything: it is keyed on the names documents actually
+    /// ask for, which is small, and it holds no file handles - the heavy
+    /// object is the <c>GlyphTypeface</c> WPF loads behind the name, and WPF
+    /// caches that itself.
+    /// </para>
+    /// </remarks>
+    private static FontFamily Installed(string name) =>
+        InstalledByName.GetOrAdd(name, static n => new FontFamily(n));
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, FontFamily>
+        InstalledByName = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// The font-folder family with this name, without touching the Windows
@@ -478,6 +534,25 @@ internal static class FontRegistry
         lock (Gate)
         {
             return RecentlyUsed.ToList();
+        }
+    }
+
+    /// <summary>
+    /// Empties the recent list. For a test that fills it, so the ten
+    /// <c>Font N</c> entries it adds do not sit in process-wide state for the
+    /// rest of the run (IA-196).
+    /// </summary>
+    /// <remarks>
+    /// Deliberately a method here rather than reflection in the test: the list
+    /// is <c>private static readonly</c> behind <see cref="Gate"/>, and a test
+    /// reaching past that would be a second way to mutate it with none of the
+    /// locking.
+    /// </remarks>
+    internal static void ForgetRecent()
+    {
+        lock (Gate)
+        {
+            RecentlyUsed.Clear();
         }
     }
 
@@ -553,9 +628,19 @@ internal static class FontRegistry
     /// <summary>
     /// The Windows font list, fetched on first use (Section 2.1) and then kept.
     /// </summary>
+    /// <remarks>
+    /// The fast path reads through <see cref="Volatile.Read{T}"/> and the
+    /// publish writes through <see cref="Volatile.Write{T}"/> (IA-115). This
+    /// was plain double-checked locking on a plain field: correct on x64,
+    /// where stores are not reordered, and on ARM64 a reader outside the lock
+    /// could see the reference before the <c>HashSet</c> it points at was
+    /// finished being built. A Surface is a plausible machine for a portable
+    /// program, and the failure would be a crash or a silently empty font
+    /// list on one machine in a thousand launches.
+    /// </remarks>
     internal static HashSet<string> WindowsFamilies()
     {
-        if (_windowsFamilies is { } cached)
+        if (Volatile.Read(ref _windowsFamilies) is { } cached)
         {
             return cached;
         }
@@ -577,7 +662,8 @@ internal static class FontRegistry
 
             Log.Info($"Windows font list: {names.Count} families in {started.ElapsedMilliseconds} ms");
 
-            _windowsFamilies = names;
+            Volatile.Write(ref _windowsFamilies, names);
+
             return names;
         }
     }
@@ -642,7 +728,7 @@ internal static class FontRegistry
 
         try
         {
-            var watcher = new FileSystemWatcher(AppPaths.FontDir)
+            var watcher = new FileSystemWatcher(AppPaths.EnsureFontDir())
             {
                 IncludeSubdirectories = true,
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
@@ -697,9 +783,27 @@ internal static class FontRegistry
                 if (since < ChangeBatch)
                 {
                     _changePending = true;
+
+                    // The continuation catches its own throw (IA-115). It was
+                    // discarded with `_ =`, so anything RaiseChanged threw
+                    // became an unobserved task exception - reaching
+                    // App.OnUnobservedTaskException, which is the handler that
+                    // exists to notice this pattern rather than to be part of
+                    // it.
                     _ = Task.Delay(ChangeBatch - since).ContinueWith(
-                        _ => RaiseChanged(force: true),
+                        _ =>
+                        {
+                            try
+                            {
+                                RaiseChanged(force: true);
+                            }
+                            catch (Exception ex)
+                            {
+                                Log.Error("the fonts-changed notification failed", ex);
+                            }
+                        },
                         TaskScheduler.Default);
+
                     return;
                 }
             }
@@ -753,5 +857,10 @@ internal static class FontRegistry
         }
     }
 
-    internal static void OnFontsChanged() => FontsChanged?.Invoke(null, EventArgs.Empty);
+    // OnFontsChanged used to be here: a public way to raise FontsChanged with
+    // no dispatcher marshalling, called by nothing (IA-111). It was worse than
+    // dead - RaiseChanged and OnUi a few hundred lines up go to some trouble
+    // to marshal exactly this event, because this file has already been bitten
+    // once by raising a UI-bound event off a background thread, and the first
+    // caller of this one would have been bitten again.
 }

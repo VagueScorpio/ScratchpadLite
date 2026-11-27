@@ -53,6 +53,34 @@ public class ReleaseAuditTests
         return null;
     }
 
+    /// <summary>
+    /// The gate's own precondition, checked rather than assumed.
+    /// </summary>
+    /// <remarks>
+    /// Every test in this class begins by returning early when RepoRoot comes
+    /// back null, which is right - the source may not be there. But it means
+    /// renaming the solution, or running the tests from somewhere else, turns
+    /// nine tests about the release configuration into nine no-ops that still
+    /// appear in the green count, and the one test that would have noticed is
+    /// gated the same way (IA-197).
+    /// <para>
+    /// This test is deliberately NOT gated. It fails when run from a path
+    /// where the repository cannot be found, which is the only way the nine
+    /// silent passes become visible.
+    /// </para>
+    /// </remarks>
+    [Fact]
+    public void TheRepositoryRootIsFoundFromTheTestOutput()
+    {
+        var root = RepoRoot();
+
+        Assert.NotNull(root);
+        Assert.True(
+            File.Exists(Path.Combine(root!, "Directory.Build.props")),
+            $"{root} does not look like the repository root, so the nine gated tests in this "
+            + "class are passing without checking anything.");
+    }
+
     private static XDocument? Manifest()
     {
         if (RepoRoot() is not { } root)

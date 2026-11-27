@@ -414,12 +414,14 @@ public class PrintingTests
         // Whether this PC has it is not this test's business - it can be turned
         // off in Windows Features. What matters is that looking does not throw
         // and that anything found is the right queue.
-        var queue = Printing.FindPdfPrinter();
+        // The server is the caller's now, so that the queue does not outlive it
+        // (IA-190).
+        using var server = new System.Printing.LocalPrintServer();
+        using var queue = Printing.FindPdfPrinter(server);
 
         if (queue is not null)
         {
             Assert.Equal(Printing.PdfPrinterName, queue.Name);
-            queue.Dispose();
         }
     }
 

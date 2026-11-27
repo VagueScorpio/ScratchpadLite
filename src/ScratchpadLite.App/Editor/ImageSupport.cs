@@ -52,6 +52,19 @@ internal static class ImageSupport
     /// </remarks>
     internal const long MaxImageBytes = 64L * 1024 * 1024;
 
+    /// <summary>
+    /// How many pixels a picture may claim, however few bytes it takes to say
+    /// so.
+    /// </summary>
+    /// <remarks>
+    /// A byte limit is not a decompression limit. A 40 KB PNG can declare
+    /// 50,000 by 50,000 pixels, and decoding that asks for roughly 10 GB -
+    /// which is an OutOfMemoryException that no catch around the decoder can
+    /// usefully absorb. 120 megapixels is well past any photograph a person
+    /// puts in a letter; a 48-megapixel phone camera is under half of it.
+    /// </remarks>
+    internal const long MaxImagePixels = 120_000_000;
+
     // --------------------------------------------------------------- insert --
 
     /// <summary>Why a picture could not be inserted, in words meant for a person.</summary>
@@ -172,6 +185,34 @@ internal static class ImageSupport
     {
         try
         {
+            // The header is read first, without decoding a pixel, because the
+            // byte limit above says nothing about how big the picture claims
+            // to be. A 40 KB PNG can declare 50,000 x 50,000, which is about
+            // 10 GB of ARGB and takes the process out before any catch here
+            // gets a chance. DelayCreation gives the dimensions off the header
+            // alone.
+            using (var probe = new MemoryStream(bytes, writable: false))
+            {
+                var header = BitmapDecoder.Create(
+                    probe,
+                    BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
+                    BitmapCacheOption.None);
+
+                if (header.Frames.Count > 0)
+                {
+                    var frame = header.Frames[0];
+                    var pixels = (long)frame.PixelWidth * frame.PixelHeight;
+
+                    if (pixels > MaxImagePixels)
+                    {
+                        throw new ImageException(
+                            $"This picture is {frame.PixelWidth} by {frame.PixelHeight} pixels, which is "
+                            + $"too large to put in a document. The limit is {MaxImagePixels / 1_000_000} "
+                            + "megapixels.");
+                    }
+                }
+            }
+
             var bitmap = new BitmapImage();
 
             bitmap.BeginInit();
@@ -232,29 +273,59 @@ internal static class ImageSupport
     /// <see cref="System.Runtime.CompilerServices.ConditionalWeakTable{TKey,TValue}"/>
     /// so that happens without anyone remembering to clear it.
     /// </para>
+    /// <para>
+    /// The VALUES are weak too. This is a deduplication cache and nothing more:
+    /// the bytes are owned by the payload on the picture's own
+    /// <c>Image.Tag</c>, and WPF's undo stack holds the Image, so an entry
+    /// going away cannot lose anything - the worst it costs is a later
+    /// identical paste getting its own copy. Strong values meant bytes were
+    /// added on insert and never removed on delete, so inserting six 20 MB
+    /// photos and deleting five of them kept all six for the life of the
+    /// document, with memory climbing for no visible reason and closing the tab
+    /// the only remedy (IA-153).
+    /// </para>
     /// </remarks>
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<
         FlowDocument,
-        Dictionary<string, byte[]>> Stores = new();
+        Dictionary<string, WeakReference<byte[]>>> Stores = new();
 
     private static SpProps.ImagePayload Store(RichTextBox editor, byte[] bytes, string mime, string alt)
     {
         var store = Stores.GetOrCreateValue(editor.Document);
         var key = Convert.ToHexString(SHA1.HashData(bytes));
 
-        if (store.TryGetValue(key, out var existing))
+        if (store.TryGetValue(key, out var held) && held.TryGetTarget(out var existing))
         {
             return new SpProps.ImagePayload(existing, mime, alt);
         }
 
-        store[key] = bytes;
+        store[key] = new WeakReference<byte[]>(bytes);
+
+        // The dead entries, swept while we are already here. Cheap: this runs
+        // once per picture inserted, over a dictionary with one entry per
+        // distinct picture.
+        if (store.Count > 8)
+        {
+            foreach (var dead in store.Where(e => !e.Value.TryGetTarget(out _)).Select(e => e.Key).ToList())
+            {
+                store.Remove(dead);
+            }
+        }
 
         return new SpProps.ImagePayload(bytes, mime, alt);
     }
 
-    /// <summary>How many distinct pictures a document is holding, for the tests.</summary>
+    /// <summary>
+    /// How many distinct pictures a document is holding, for the tests.
+    /// </summary>
+    /// <remarks>
+    /// Counts the entries whose bytes are still reachable, since the rest are
+    /// only waiting to be swept.
+    /// </remarks>
     internal static int DistinctImageCount(FlowDocument document) =>
-        Stores.TryGetValue(document, out var store) ? store.Count : 0;
+        Stores.TryGetValue(document, out var store)
+            ? store.Count(e => e.Value.TryGetTarget(out _))
+            : 0;
 
     // --------------------------------------------------------- properties ----
 
@@ -498,31 +569,35 @@ internal static class ImageSupport
         }
 
         /// <summary>
-        /// Puts one undo entry on the stack for the whole drag.
+        /// Marks the document changed when a resize finishes.
         /// </summary>
         /// <remarks>
-        /// The drag itself sets Width and Height directly, outside any change
-        /// block: a RichTextBox records nothing for a property set on a
-        /// UIElement it merely hosts, so there is nothing to group. Re-applying
-        /// the final size inside a change block is what makes one Ctrl+Z put
-        /// the picture back.
+        /// This used to claim it put "one undo entry on the stack for the whole
+        /// drag", by reading the final width and height and assigning them back
+        /// inside a change block. Assigning a property the value it already
+        /// holds records nothing - and the remark's own first sentence says
+        /// why nothing could have been recorded anyway: a RichTextBox does not
+        /// track a property set on a UIElement it merely hosts. So the method
+        /// did nothing at all, under a comment asserting that Ctrl+Z worked.
+        /// <para>
+        /// Resizing a picture is therefore NOT undoable, and that is now
+        /// written down in USER_GUIDE.md's Known limitations rather than
+        /// contradicted here. Making it undoable means giving the adorner its
+        /// own undo entry, which is a feature rather than a repair - audit
+        /// IA-151, deferred.
+        /// </para>
+        /// <para>
+        /// What this does do is mark the document dirty, which the drag
+        /// otherwise would not: a resize is a change the user expects to be
+        /// asked about on exit.
+        /// </para>
         /// </remarks>
         private void Done()
         {
-            var width = _image.Width;
-            var height = _image.Height;
-
+            // An empty change block is enough to mark the document modified
+            // without pretending to record the resize.
             _editor.BeginChange();
-
-            try
-            {
-                _image.Width = width;
-                _image.Height = height;
-            }
-            finally
-            {
-                _editor.EndChange();
-            }
+            _editor.EndChange();
         }
 
         private static double Current(double set, double actual) =>

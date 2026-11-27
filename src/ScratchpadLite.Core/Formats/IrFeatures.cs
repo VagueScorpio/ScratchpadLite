@@ -70,7 +70,16 @@ public static class IrFeatures
 
         // Every style but Normal is a heading or a named look that only a
         // format with styles can carry.
-        if (paragraph.StyleName is not ("Normal" or ""))
+        //
+        // Compared without case, because StyleSheet keys its dictionary with
+        // OrdinalIgnoreCase: a document carrying "normal" is Normal to the
+        // style sheet, and was a heading to this check (IA-074). A null name
+        // also satisfied the old pattern, which a hand-edited recovery file can
+        // produce. Either way the save warning claimed heading styles would be
+        // lost when there were none - the dismiss-training this class exists to
+        // prevent.
+        if (!string.IsNullOrEmpty(paragraph.StyleName)
+            && !paragraph.StyleName.Equals("Normal", StringComparison.OrdinalIgnoreCase))
         {
             used |= Capabilities.Headings;
         }
@@ -92,7 +101,11 @@ public static class IrFeatures
 
     private static void Scan(CharStyle style, ref Capabilities used)
     {
-        if (style.Bold || style.Italic || style.Strike
+        // "Has a value", not "is true": a run that says false carries direct
+        // formatting just as much as one that says true - it is bold turned
+        // off against a style that has it on. Only null carries none
+        // (IA-189).
+        if (style.Bold is not null || style.Italic is not null || style.Strike
             || style.Vertical != VAlign.Normal
             || style.SmallCaps
             || style.AllCapsPreserved)

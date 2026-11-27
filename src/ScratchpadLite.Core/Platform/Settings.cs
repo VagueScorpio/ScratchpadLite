@@ -122,6 +122,85 @@ public sealed record Settings
     public double? WindowHeight { get; init; }
     public bool WindowMaximized { get; init; }
 
+    /// <summary>
+    /// The ranges the numeric settings have to be inside, in the one place
+    /// that both <see cref="Checked"/> and the consumers can see them.
+    /// </summary>
+    /// <remarks>
+    /// The bounds already existed, as constants on <c>AutoSave</c>,
+    /// <c>Recovery</c> and <c>EditorView</c> in the App project, with the
+    /// Preferences dialog's own literals beside them. Core cannot reference
+    /// those, and a clamp here with numbers of its own would have been a
+    /// second opinion about the same range - the shape of defect this audit
+    /// found repeatedly. They live here and the App constants point at them,
+    /// which is what was done for <c>MinSizePt</c> in IA-006.
+    /// </remarks>
+    public const int MinIntervalSeconds = 15;
+
+    /// <summary>See <see cref="MinIntervalSeconds"/>.</summary>
+    public const int MaxIntervalSeconds = 30 * 60;
+
+    /// <summary>
+    /// The most the menu can be asked to show. It matches the number
+    /// RecentFiles keeps on disk: the Preferences dialog used to accept 40
+    /// while the list kept 20, so a setting above 20 silently did less than it
+    /// said (IA-042, second sighting).
+    /// </summary>
+    public const int MaxRecentFilesCount = 20;
+
+    /// <summary>See <see cref="MinIntervalSeconds"/>.</summary>
+    public const double MinZoom = 0.5;
+
+    /// <summary>See <see cref="MinIntervalSeconds"/>.</summary>
+    public const double MaxZoom = 4.0;
+
+    /// <summary>See <see cref="MinIntervalSeconds"/>. One megabyte.</summary>
+    public const long MinOpenFileBytes = 1024L * 1024;
+
+    /// <summary>See <see cref="MinIntervalSeconds"/>. Two gigabytes.</summary>
+    public const long MaxOpenFileBytesAllowed = 2048L * 1024 * 1024;
+
+    /// <summary>
+    /// This, with every numeric field brought inside the range its consumer can
+    /// use.
+    /// </summary>
+    /// <remarks>
+    /// <c>settings.json</c> is a file the user is invited to edit, so every
+    /// number in it arrives from outside the program. The consumers clamp,
+    /// which is the right place for it, and all but one of them did - the
+    /// editor's <c>ApplyDefaults</c> checked the style sheet's size and then
+    /// fell back to <c>DefaultFontSizePt</c> unchecked, so
+    /// <c>"defaultFontSizePt": 0</c> plus a Normal style with no positive size
+    /// gave WPF a <c>FontSize</c> of 0 during window construction, which it
+    /// rejects (IA-072). Clamped once, here, so the per-consumer clamps are
+    /// belt-and-braces rather than load-bearing.
+    /// <para>
+    /// Applied on <see cref="Load"/> only. A <see cref="Settings"/> built in
+    /// code is the program's own and is left alone, which is also what keeps
+    /// this off the startup path for a first run with no file.
+    /// </para>
+    /// <para>
+    /// NaN and infinity need no handling: JSON cannot express them, and an
+    /// out-of-range literal makes <c>Deserialize</c> throw <c>JsonException</c>,
+    /// which <see cref="Load"/>'s filter already turns into defaults. That is
+    /// the serializer covering them rather than this code, which is worth
+    /// knowing deliberately.
+    /// </para>
+    /// </remarks>
+    public Settings Checked() => this with
+    {
+        Zoom = Math.Clamp(Zoom, MinZoom, MaxZoom),
+        DefaultFontSizePt = Math.Clamp(
+            DefaultFontSizePt, Model.StyleSheet.MinSizePt, Model.StyleSheet.MaxSizePt),
+        RecoveryIntervalSeconds = Math.Clamp(
+            RecoveryIntervalSeconds, MinIntervalSeconds, MaxIntervalSeconds),
+        AutoSaveIntervalSeconds = Math.Clamp(
+            AutoSaveIntervalSeconds, MinIntervalSeconds, MaxIntervalSeconds),
+        RecentFilesCount = Math.Clamp(RecentFilesCount, 0, MaxRecentFilesCount),
+        SpellCheckMaxCharacters = Math.Max(0, SpellCheckMaxCharacters),
+        MaxOpenFileBytes = Math.Clamp(MaxOpenFileBytes, MinOpenFileBytes, MaxOpenFileBytesAllowed),
+    };
+
     /// <summary>Loads settings, or returns defaults when the file is missing or damaged.</summary>
     public static Settings Load(string path)
     {
@@ -133,7 +212,9 @@ public sealed record Settings
             }
 
             using var stream = File.OpenRead(path);
-            return JsonSerializer.Deserialize(stream, SettingsJson.Default.Settings) ?? new Settings();
+            return (JsonSerializer.Deserialize(stream, SettingsJson.Default.Settings)
+                    ?? new Settings())
+                .Checked();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -158,8 +239,49 @@ public sealed record Settings
             // not hypothetical - it showed up the first time build.ps1 ran five
             // --measure-startup launches without waiting between them.
             var temp = $"{path}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(temp, json);
-            File.Move(temp, path, overwrite: true);
+
+            try
+            {
+                // Flushed to the disk before the swap, not just to the OS's
+                // write cache. The doc comment on this method says "atomically"
+                // and File.WriteAllText does not get there on its own: a power
+                // loss just after the move could leave a settings.json of zero
+                // length, which is worse than the old one - the file that was
+                // being protected is gone and the replacement is empty.
+                using (var stream = new FileStream(
+                           temp,
+                           new FileStreamOptions
+                           {
+                               Mode = FileMode.CreateNew,
+                               Access = FileAccess.Write,
+                               Share = FileShare.None,
+                           }))
+                {
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(json);
+
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                File.Move(temp, path, overwrite: true);
+            }
+            catch
+            {
+                // The temp used to be left behind whenever the move failed,
+                // accumulating one file per failed exit beside the user's
+                // settings.
+                try
+                {
+                    File.Delete(temp);
+                }
+                catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+                {
+                    // The outer handler reports the real failure; a stray .tmp
+                    // is not worth a second complaint.
+                }
+
+                throw;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

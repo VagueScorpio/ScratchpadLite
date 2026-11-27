@@ -1,0 +1,38 @@
+<Project>
+
+  <!-- THE single place every package version is written (IA-220). Three of
+       them - Microsoft.NET.Test.Sdk, xunit and xunit.runner.visualstudio - were
+       pinned in both test projects, so bumping one and not the other would have
+       put two xunit versions in one solution. Dependabot groups those two files
+       into one pull request, which hides the risk rather than removing it.
+
+       This is the same rule as <Version> in Directory.Build.props: a constant
+       lives in one file, and the projects reference it by name. A
+       PackageReference anywhere in the solution that carries its own Version
+       attribute is now a build error, which is what makes the rule hold.
+
+       Why each package is in the build, and what it costs in startup time and
+       .exe size, is in THIRD_PARTY_LICENSES.txt. -->
+
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Shipped inside the .exe (src\ScratchpadLite.Core). -->
+    <PackageVersion Include="DocumentFormat.OpenXml" Version="3.5.1" />
+    <PackageVersion Include="Markdig" Version="0.42.0" />
+    <!-- Pinned explicitly: the version the Open XML SDK asks for transitively
+         has a known high-severity advisory (GHSA-f32c-w444-8ppv). -->
+    <PackageVersion Include="System.IO.Packaging" Version="10.0.14" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Test-only. Never reaches the .exe. -->
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageVersion Include="xunit" Version="2.9.2" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="2.8.2" />
+    <PackageVersion Include="Xunit.StaFact" Version="1.2.69" />
+  </ItemGroup>
+
+</Project>

@@ -25,7 +25,16 @@ namespace ScratchpadLite.App.UI;
 public partial class MainWindow
 {
     /// <summary>The tab being worked on. There is always at least one.</summary>
-    private DocumentSession Session => _tabs.Active!;
+    /// <remarks>
+    /// Says so rather than asserting it with <c>!</c> - see
+    /// <c>MainWindow.Editor</c> for why the invariant holds and why the type
+    /// system does not carry it (IA-235).
+    /// </remarks>
+    private DocumentSession Session =>
+        _tabs.Active
+        ?? throw new InvalidOperationException(
+            "the window has no active tab; one is opened before it is shown and closing "
+            + "the last one opens another, so this means that invariant has been broken");
 
     /// <summary>Set while a file is being read or written, so two cannot overlap.</summary>
     private bool _busy;
@@ -77,6 +86,21 @@ public partial class MainWindow
     private async Task LoadPendingAsync(DocumentSession session)
     {
         if (session.PendingPath is not { } path)
+        {
+            return;
+        }
+
+        // Tested HERE, before the pending path is consumed, because the read
+        // gives up immediately when another file operation holds _busy - and
+        // that window is as wide as the font index wait, up to ten seconds on
+        // a cold start. Clearing first and then discovering the read could not
+        // run left the tab with no pending path and no document while it still
+        // carried the real FilePath: an empty editor, not dirty, no error, and
+        // nothing to retry from, because every caller gates on PendingPath.
+        // The next Ctrl+S then wrote that empty document over the user's file.
+        // Nothing can take _busy between this test and ReadIntoAsync claiming
+        // it, since both run on the UI thread with no await in between.
+        if (_busy)
         {
             return;
         }
@@ -195,33 +219,77 @@ public partial class MainWindow
             // the background, and the IR comes from walking the result.
             var opened = IsRtf(path)
                 ? ReadRtf(view, path)
-                : await DocumentIo.ReadAsync(path, _styles, CancellationToken.None).ConfigureAwait(true);
+                : await DocumentIo.ReadAsync(path, _styles, _settings.MaxOpenFileBytes, CancellationToken.None)
+                    .ConfigureAwait(true);
 
-            session.FilePath = path;
-            session.PendingPath = null;
-            session.Meta = opened.Document.Meta;
-            session.Page = opened.Document.Page;
-            session.OpenedStamp = opened.Stamp;
-            session.OpenWarnings = opened.Warnings;
-            session.FontsUsed = opened.Document.FontsUsed;
-            session.LastSavedIr = opened.Document;
-            session.FormatName = FormatRegistry.InfoFor(Path.GetExtension(path))?.Name ?? "TXT";
+            // Captured before anything below commits the tab to the new file.
+            // Everything from here to AfterDocumentChanged can throw - a run
+            // size of zero reaching FontSize, an image WPF cannot decode - and
+            // none of it used to roll back. The tab was left pointing at the
+            // new path while the editor still showed the PREVIOUS document,
+            // with the new file's OpenedStamp, so the next Ctrl+S wrote the old
+            // content over the new file and the changed-on-disk warning stayed
+            // quiet because the stamp matched. Title bar and tab header both
+            // agreed with the wrong answer.
+            var previous = (
+                session.FilePath,
+                session.PendingPath,
+                session.Meta,
+                session.Page,
+                session.OpenedStamp,
+                session.OpenWarnings,
+                session.FontsUsed,
+                session.LastSavedIr,
+                session.FormatName,
+                Document: view.Editor.Document);
 
-            // Before the document is built, so a run asking for a family the
-            // file brought with it resolves to that font rather than to
-            // whatever this PC has under the same name (Section 7.4).
-            LoadEmbeddedFonts(session, opened.EmbeddedFonts);
-
-            // RTF has already put its own FlowDocument in the editor, and
-            // rebuilding it from the walked IR would throw away whatever WPF's
-            // converter kept that the IR has no room for.
-            if (!IsRtf(path))
+            try
             {
-                view.Editor.Document =
-                    DocumentIo.ToFlowDocument(opened.Document, _styles, session.Id);
-            }
+                session.FilePath = path;
+                session.PendingPath = null;
+                session.Meta = opened.Document.Meta;
+                session.Page = opened.Document.Page;
+                session.OpenedStamp = opened.Stamp;
+                session.OpenWarnings = opened.Warnings;
+                session.FontsUsed = opened.Document.FontsUsed;
+                session.LastSavedIr = opened.Document;
+                session.FormatName = FormatRegistry.InfoFor(Path.GetExtension(path))?.Name ?? "TXT";
 
-            AfterDocumentChanged(session);
+                // Before the document is built, so a run asking for a family the
+                // file brought with it resolves to that font rather than to
+                // whatever this PC has under the same name (Section 7.4).
+                LoadEmbeddedFonts(session, opened.EmbeddedFonts);
+
+                // RTF has already put its own FlowDocument in the editor, and
+                // rebuilding it from the walked IR would throw away whatever WPF's
+                // converter kept that the IR has no room for.
+                if (!IsRtf(path))
+                {
+                    view.Editor.Document =
+                        DocumentIo.ToFlowDocument(opened.Document, _styles, session.Id);
+                }
+
+                AfterDocumentChanged(session);
+            }
+            catch
+            {
+                // Put the tab back the way it was, then let the handlers below
+                // report the failure as they always have. A tab that still
+                // shows the old document must still claim to BE the old
+                // document, or the next save destroys the file it now names.
+                session.FilePath = previous.FilePath;
+                session.PendingPath = previous.PendingPath;
+                session.Meta = previous.Meta;
+                session.Page = previous.Page;
+                session.OpenedStamp = previous.OpenedStamp;
+                session.OpenWarnings = previous.OpenWarnings;
+                session.FontsUsed = previous.FontsUsed;
+                session.LastSavedIr = previous.LastSavedIr;
+                session.FormatName = previous.FormatName;
+                view.Editor.Document = previous.Document;
+
+                throw;
+            }
 
             if (ReferenceEquals(session, _tabs.Active))
             {
@@ -274,13 +342,87 @@ public partial class MainWindow
     /// one that is read-only and one that changed on disk - which is why
     /// skipping the dialogs here is not skipping the checks.
     /// </remarks>
-    private async Task<bool> SaveAsync(DocumentSession session, bool saveAs, bool fromAutoSave = false)
+    /// <param name="walked">
+    /// The document already read off the editor, when the caller has one.
+    /// AutoSave walks every document to decide whether to save it, and then
+    /// the save walked it again - twice per document per AutoSave, where the
+    /// walk is the expensive half and the only half that blocks the UI
+    /// (IA-226).
+    /// </param>
+    private async Task<bool> SaveAsync(
+        DocumentSession session,
+        bool saveAs,
+        bool fromAutoSave = false,
+        SpDocument? walked = null)
     {
         if (_busy)
         {
             return false;
         }
 
+        // Claimed HERE, before the dialogs, and held for the whole operation.
+        //
+        // It used to be claimed after them, just before the write. A modal
+        // dialog pumps the dispatcher, and WPF raises OnDeactivated when an
+        // owned dialog takes activation - which fires AutoSaveEverythingAsync.
+        // That inner save passed the test above, took the flag, and its own
+        // finally cleared it while the outer write was still running: two
+        // writers on one file and one .bak, last writer winning. No corruption,
+        // because the temporary names are GUIDs, but the content that landed
+        // was not reliably the content being saved.
+        //
+        // The guard did stop the plain re-entrancy case; the fault was where it
+        // was taken, not that it existed.
+        _busy = true;
+
+        try
+        {
+            return await SaveCoreAsync(session, saveAs, fromAutoSave, walked).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            // The last resort, and it has to be here rather than inside
+            // SaveCoreAsync, because that method's own try begins after the
+            // document walk - DocumentIo.ToIr, the riskiest thing in the whole
+            // operation, since it reads a FlowDocument the user has been
+            // editing (IA-221). A throw there escaped into a discarded Task:
+            // OnUnobservedTaskException logs it at GC finalisation and does
+            // nothing else, so on screen Ctrl+S did nothing at all. The
+            // asterisk stayed, no dialog, no status line, and the user had no
+            // way to know their document was not saved.
+            Log.Error("saving failed", ex);
+            Status.ShowMessage(
+                $"{Path.GetFileName(session.FilePath) ?? "The document"} could not be saved.",
+                transient: false);
+
+            if (!fromAutoSave)
+            {
+                MessageBox.Show(
+                    this,
+                    $"This document could not be saved.\n\n{ex.Message}",
+                    "Save",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+
+            return false;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    /// <summary>
+    /// The save itself. Runs with <c>_busy</c> already held by
+    /// <see cref="SaveAsync"/>, which is the only caller.
+    /// </summary>
+    private async Task<bool> SaveCoreAsync(
+        DocumentSession session,
+        bool saveAs,
+        bool fromAutoSave,
+        SpDocument? walked)
+    {
         var view = _tabs.ViewFor(session);
         var path = session.FilePath;
 
@@ -299,12 +441,18 @@ public partial class MainWindow
             }
         }
 
-        var document = DocumentIo.ToIr(view.Editor.Document, session, _styles);
+        // The caller's walk when there is one. See SaveAsync's walked
+        // parameter (IA-226).
+        var document = walked ?? DocumentIo.ToIr(view.Editor.Document, session, _styles);
 
         if (!fromAutoSave)
         {
             // The lossy-format check (Section 7.1), on what this document
             // actually uses rather than on the format in general.
+            // What the user actually chose, before the lossy-format question
+            // is allowed to derive something else from it.
+            var chosen = path;
+
             var decided = ConfirmLossyFormat(document, path);
 
             if (decided is null)
@@ -313,6 +461,18 @@ public partial class MainWindow
             }
 
             path = decided;
+
+            // "Save as DOCX instead" answers with Path.ChangeExtension of the
+            // chosen path - a file name no dialog ever vetted, so nothing has
+            // asked about replacing what is already there. Save As is not
+            // affected: SaveFileDialog's OverwritePrompt asked, and the path
+            // it returned is the one still held here.
+            if (!string.Equals(path, chosen, StringComparison.OrdinalIgnoreCase)
+                && File.Exists(path)
+                && !ConfirmReplacing(path))
+            {
+                return false;
+            }
 
             if (!ConfirmOverwriteIfChangedOnDisk(session, path))
             {
@@ -324,8 +484,6 @@ public partial class MainWindow
         // the file was opened, written once. A backup per AutoSave would be a
         // backup of the state two minutes ago, which is worth nothing.
         var keepBak = _settings.KeepBakFile && !(_settings.AutoSaveEnabled && session.BakWritten);
-
-        _busy = true;
 
         try
         {
@@ -384,10 +542,6 @@ public partial class MainWindow
 
             Status.ShowMessage(message, transient: false);
             Complain(message, fromAutoSave);
-        }
-        finally
-        {
-            _busy = false;
         }
 
         return false;
@@ -547,7 +701,13 @@ public partial class MainWindow
         dialog.Describe(format.Name, lost, offerDocx: !format.Extensions.Contains(".docx"));
         dialog.ShowDialog();
 
-        if (dialog.Silence)
+        // Only when the user went ahead. Silence is just the check box's state,
+        // and this read sat above the switch - so ticking the box and then
+        // thinking again and pressing Cancel abandoned the save AND suppressed
+        // the warning for the rest of the session, meaning the next save to
+        // that format lost content with nothing said. That inverts the
+        // dialog's own purpose (IA-075).
+        if (dialog.Silence && dialog.Result != Dialogs.SaveWarning.Answer.Cancel)
         {
             DocumentSession.SilencedWarnings.Add(format.Name);
         }
@@ -564,6 +724,21 @@ public partial class MainWindow
     /// Asks before overwriting a file something else has changed since it was
     /// opened (Section 6.14).
     /// </summary>
+    /// <summary>
+    /// Asks before replacing a file the user never named.
+    /// </summary>
+    private bool ConfirmReplacing(string path)
+    {
+        var answer = MessageBox.Show(
+            this,
+            $"{Path.GetFileName(path)} already exists.\n\nReplace it?",
+            "Save",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        return answer == MessageBoxResult.Yes;
+    }
+
     private bool ConfirmOverwriteIfChangedOnDisk(DocumentSession session, string path)
     {
         if (!string.Equals(path, session.FilePath, StringComparison.OrdinalIgnoreCase))
@@ -619,6 +794,14 @@ public partial class MainWindow
 
         ReleaseEmbeddedFonts(session);
         _recovery.Forget(session);
+
+        // The resize handles are held in two static fields, and the adorner
+        // holds the editor it was made for. Nothing took them off when a tab
+        // closed, so closing a tab with a picture selected kept that tab's
+        // editor and its whole document alive for the life of the process -
+        // and this is an application meant to be left open all day. Deleting a
+        // picture was the only thing that cleared them.
+        ScratchpadLite.App.Editor.ImageSupport.Remove();
 
         var remaining = _tabs.Remove(session);
 
@@ -726,7 +909,9 @@ public partial class MainWindow
     {
         OpenRecentMenu.Items.Clear();
 
-        var recent = RecentFiles.Load(10);
+        // The user's setting, not a literal. Preferences has always shown and
+        // saved this number and nothing had ever read it.
+        var recent = RecentFiles.Load(Math.Clamp(_settings.RecentFilesCount, 1, 20));
 
         if (recent.Count == 0)
         {

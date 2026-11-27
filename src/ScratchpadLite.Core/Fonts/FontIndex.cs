@@ -25,7 +25,17 @@ public enum FontStatus
     /// <summary>Something went wrong. The message is the reason.</summary>
     Failed,
 
-    /// <summary>The file is gone, but its family stays registered until restart.</summary>
+    /// <summary>
+    /// Reserved, and set by nothing.
+    /// </summary>
+    /// <remarks>
+    /// It used to claim "the file is gone, but its family stays registered
+    /// until restart", which nothing implements: a removed file is pruned from
+    /// the index outright (IA-093). Kept rather than deleted because this enum
+    /// is persisted in index.json, so removing a value means an older index
+    /// could name a status this build does not know - which would need a
+    /// CurrentVersion bump, more trouble than the cleanup is worth.
+    /// </remarks>
     Removed,
 }
 
@@ -52,6 +62,11 @@ public sealed class FontIndex
     public const int CurrentVersion = 1;
 
     /// <summary>One catalog card.</summary>
+    /// <param name="SourcePath">
+    /// The path RELATIVE to the font folder, despite the name, because that is
+    /// what IsUnchanged, Find and PruneMissing all key on. An absolute path
+    /// here would silently miss every cache hit (IA-099).
+    /// </param>
     public sealed record Entry(
         string SourcePath,
         long Length,
@@ -101,7 +116,17 @@ public sealed class FontIndex
 
     public int Version { get; private init; } = CurrentVersion;
 
-    public IReadOnlyCollection<Entry> Entries => _byPath.Values;
+    /// <summary>Every entry, as a snapshot.</summary>
+    /// <remarks>
+    /// A copy, not <c>_byPath.Values</c>. That is a live view over the
+    /// dictionary, and the index is rewritten wholesale by the background
+    /// preparation thread while the Font Report enumerates it on the UI thread
+    /// - which is an InvalidOperationException in front of the user, for
+    /// nothing more than having the report open while fonts/ changed. No
+    /// caller needs live semantics; every one of them is reading a list to
+    /// show it or to group it.
+    /// </remarks>
+    public IReadOnlyCollection<Entry> Entries => _byPath.Values.ToArray();
 
     /// <summary>True when the index was rebuilt rather than read.</summary>
     public bool WasRebuilt { get; private init; }
@@ -163,8 +188,22 @@ public sealed class FontIndex
             var json = JsonSerializer.Serialize(file, FontIndexJson.Default.FontIndexFile);
             var temp = $"{indexPath}.{Guid.NewGuid():N}.tmp";
 
-            File.WriteAllText(temp, json);
-            File.Move(temp, indexPath, overwrite: true);
+            // The temp file is removed if the move does not happen, which
+            // FontCache.Store has always done and this did not: every failed
+            // save left an index.json.<guid>.tmp in data/font_cache/ that
+            // nothing ever cleaned up, and two copies of the app sharing one
+            // data folder make a failed move an ordinary event rather than a
+            // rare one (IA-098).
+            try
+            {
+                File.WriteAllText(temp, json);
+                File.Move(temp, indexPath, overwrite: true);
+            }
+            catch
+            {
+                FontCache.TryDelete(temp);
+                throw;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -234,7 +273,15 @@ public sealed class FontIndex
         return released.Where(name => !stillUsed.Contains(name)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    /// <summary>The usable entries, one per family, resolving duplicates.</summary>
+    /// <summary>Every entry that can be registered.</summary>
+    /// <remarks>
+    /// One entry per usable FILE, not one per family: this used to say "one per
+    /// family, resolving duplicates" and does neither - there is no grouping
+    /// here at all (IA-094). Duplicates are settled earlier, by
+    /// FontPreparer.MarkDuplicates flipping Status, so a duplicate never
+    /// reaches this filter. A caller who trusted the old wording would
+    /// register the same family twice.
+    /// </remarks>
     public IEnumerable<Entry> Usable() => _byPath.Values.Where(e => e.IsUsable);
 }
 

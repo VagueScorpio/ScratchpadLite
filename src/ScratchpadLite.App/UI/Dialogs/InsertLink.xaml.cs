@@ -41,7 +41,7 @@ public partial class InsertLink : Window
     internal void Describe(string url, string text, bool editing)
     {
         UrlBox.Text = url ?? "";
-        TextBox.Text = text ?? "";
+        DisplayBox.Text = text ?? "";
 
         RemoveButton.Visibility = editing ? Visibility.Visible : Visibility.Collapsed;
         Title = editing ? "Edit Link" : "Insert Link";
@@ -51,6 +51,13 @@ public partial class InsertLink : Window
 
     private void OnOk(object sender, RoutedEventArgs e)
     {
+        // The red sentence from a previous attempt goes first. It was set to
+        // Visible and never set back, so a complaint the user had already
+        // answered stayed on screen - and in the resizable Preferences window
+        // it stayed while they moved to a tab where it made no sense
+        // (IA-079).
+        Problem.Visibility = Visibility.Collapsed;
+
         var typed = UrlBox.Text.Trim();
 
         if (typed.Length == 0)
@@ -63,7 +70,7 @@ public partial class InsertLink : Window
         }
 
         Url = WithScheme(typed);
-        DisplayText = TextBox.Text;
+        DisplayText = DisplayBox.Text;
         DialogResult = true;
     }
 
@@ -110,10 +117,21 @@ public partial class InsertLink : Window
             : "Windows may not be able to open this address.";
     }
 
+    /// <remarks>
+    /// A Windows drive path is left alone. The test was "://" or mailto: or a
+    /// UNC prefix, and <c>C:\Users\me\notes.docx</c> matches none of them, so a
+    /// link to a local file silently became
+    /// <c>https://C:\Users\me\notes.docx</c> - a nonsense web address, under a
+    /// note about the address that reads as a warning about the user's typing
+    /// rather than about this rewrite (IA-086). UNC paths were already handled;
+    /// drive paths were not.
+    /// </remarks>
     private static string WithScheme(string typed) =>
         typed.Contains("://", StringComparison.Ordinal)
         || typed.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)
         || typed.StartsWith(@"\\", StringComparison.Ordinal)
+        || System.IO.Path.IsPathRooted(typed)
+        || typed.StartsWith('#')
             ? typed
             : "https://" + typed;
 }

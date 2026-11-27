@@ -321,14 +321,16 @@ internal static class DocxWriter
 
         // Written explicitly as on or off rather than only when true: a run
         // inside a bold style that is deliberately not bold has to say so.
-        if (character.Bold != style.Bold)
+        // null means the run inherits, so nothing is written and Word takes
+        // the weight from the paragraph style (IA-189).
+        if (character.Bold is { } bold && bold != style.Bold)
         {
-            children.Add(new Bold { Val = character.Bold });
+            children.Add(new Bold { Val = bold });
         }
 
-        if (character.Italic != style.Italic)
+        if (character.Italic is { } italic && italic != style.Italic)
         {
-            children.Add(new Italic { Val = character.Italic });
+            children.Add(new Italic { Val = italic });
         }
 
         if (character.Underline != UnderlineKind.None)
@@ -694,23 +696,11 @@ internal static class DocxWriter
             });
     }
 
-    internal static double PaperWidthPt(string paper) => paper switch
-    {
-        "A4" => 595.3,
-        "A5" => 419.5,
-        "Legal" => 612,
-        "Tabloid" => 792,
-        _ => 612,
-    };
+    // Both of these were tables of their own, and there were three such
+    // tables in the program (IA-236). PageFacts holds the one.
+    internal static double PaperWidthPt(string paper) => PageFacts.SizeOf(paper).ShortPt;
 
-    internal static double PaperHeightPt(string paper) => paper switch
-    {
-        "A4" => 841.9,
-        "A5" => 595.3,
-        "Legal" => 1008,
-        "Tabloid" => 1224,
-        _ => 792,
-    };
+    internal static double PaperHeightPt(string paper) => PageFacts.SizeOf(paper).LongPt;
 
     private static void WriteCoreProperties(WordprocessingDocument package, SpDocument doc)
     {

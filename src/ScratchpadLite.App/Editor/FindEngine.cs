@@ -35,7 +35,25 @@ namespace ScratchpadLite.App.Editor;
 internal static class FindEngine
 {
     /// <summary>The 2-second cap Section 6.10 puts on a regular expression.</summary>
+    /// <remarks>
+    /// Handed to the <see cref="Regex"/> constructor, which applies it to each
+    /// match attempt - so it bounds one paragraph, not the search. See
+    /// <see cref="SearchBudget"/>.
+    /// </remarks>
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// The cap on a whole search, across every paragraph.
+    /// </summary>
+    /// <remarks>
+    /// The per-match timeout above is not a cap on Find. <c>All</c> runs the
+    /// pattern once per paragraph, so a document of ten thousand paragraphs
+    /// gave a pathological pattern ten thousand separate two-second budgets -
+    /// five and a half hours, on the UI thread, with Section 6.10's two-second
+    /// rule nominally satisfied the whole time. Both limits are wanted: the
+    /// per-match one stops a single paragraph, and this one stops the search.
+    /// </remarks>
+    private static readonly TimeSpan SearchBudget = TimeSpan.FromSeconds(5);
 
     /// <summary>
     /// The formatting a replacement inherits: that of the first character of
@@ -108,8 +126,18 @@ internal static class FindEngine
         var regex = options.UseRegex ? Compile(options) : null;
         var found = new List<TextRange>();
 
+        // Only a regular expression can be slow enough to need this; a literal
+        // search is linear and the clock is not worth reading per paragraph.
+        var clock = regex is null ? null : System.Diagnostics.Stopwatch.StartNew();
+
         foreach (var unit in Units(document))
         {
+            if (clock is not null && clock.Elapsed > SearchBudget)
+            {
+                throw new BadPatternException(
+                    "That pattern took too long on this document. Try a simpler one.");
+            }
+
             foreach (var (start, length) in MatchesIn(unit.Text, options, regex))
             {
                 var from = PointerAt(unit, start);
@@ -262,17 +290,43 @@ internal static class FindEngine
             return 0;
         }
 
+        // Captured as offsets from the start of the document, before anything
+        // is edited, and turned back into pointers one at a time below.
+        //
+        // Holding the TextRanges across the edits is not safe when two matches
+        // touch - "aa" in "aaaa" - because the earlier range's End and the
+        // later range's Start are the same position, and a TextPointer moves
+        // with the text around it. Replacing the later match dragged the
+        // earlier range's End along with it, so the earlier replacement then
+        // covered both: "aaaa" came out as "b" rather than "bb", with a
+        // reported count of 2. Working backwards is still right - it keeps
+        // every offset ahead of the edits - it was just not enough on its own.
+        var start = editor.Document.ContentStart;
+
+        var spans = matches
+            .Select(m => (
+                From: start.GetOffsetToPosition(m.Start),
+                To: start.GetOffsetToPosition(m.End)))
+            .ToList();
+
+        var replaced = 0;
+
         editor.BeginChange();
 
         try
         {
-            // Backwards. A TextPointer moves with the text around it, but
-            // replacing a short match with a long one still shifts everything
-            // after it, and working from the end means no range is touched
-            // before it is used.
-            for (var i = matches.Count - 1; i >= 0; i--)
+            for (var i = spans.Count - 1; i >= 0; i--)
             {
-                ReplaceOne(matches[i], replacement);
+                var from = start.GetPositionAtOffset(spans[i].From);
+                var to = start.GetPositionAtOffset(spans[i].To);
+
+                if (from is null || to is null || from.CompareTo(to) >= 0)
+                {
+                    continue;       // the document moved under us; skip it
+                }
+
+                ReplaceOne(new TextRange(from, to), replacement);
+                replaced++;
             }
         }
         finally
@@ -280,7 +334,7 @@ internal static class FindEngine
             editor.EndChange();
         }
 
-        return matches.Count;
+        return replaced;
     }
 
     private static void ReplaceOne(TextRange match, string replacement)
@@ -437,30 +491,70 @@ internal static class FindEngine
         return found;
     }
 
+    /// <summary>
+    /// Every literal match in one unit of text, as a start and a length.
+    /// </summary>
+    /// <remarks>
+    /// Two things here are easy to get wrong and were.
+    /// <para>
+    /// The match's own length is asked for rather than assumed to be the
+    /// needle's. A culture-sensitive comparison can match a span of a different
+    /// length - a precomposed e-acute against a decomposed one, German ss
+    /// against the sharp s, a ligature - and the code used to record
+    /// Needle.Length, so Replace then removed the wrong number of characters
+    /// and either ate a character or stranded one.
+    /// </para>
+    /// <para>
+    /// The scan advances past an accepted match rather than by one character.
+    /// Advancing by one returned overlapping matches - "aa" in "aaaa" gave
+    /// three, at 0, 1 and 2 - and Replace All worked through them damaging the
+    /// text around them and reporting a count that did not match what it did.
+    /// A rejected match still advances by one, because a span that is not a
+    /// whole word can legitimately contain one that is.
+    /// </para>
+    /// </remarks>
     private static List<(int Start, int Length)> LiteralMatchesIn(string text, Options options)
     {
-        var comparison = options.MatchCase
-            ? StringComparison.CurrentCulture
-            : StringComparison.CurrentCultureIgnoreCase;
+        var compare = System.Globalization.CultureInfo.CurrentCulture.CompareInfo;
+
+        var compareOptions = options.MatchCase
+            ? System.Globalization.CompareOptions.None
+            : System.Globalization.CompareOptions.IgnoreCase;
 
         var found = new List<(int, int)>();
         var from = 0;
 
-        while (from <= text.Length - options.Needle.Length)
+        while (from < text.Length)
         {
-            var at = text.IndexOf(options.Needle, from, comparison);
+            var at = compare.IndexOf(
+                text.AsSpan(from),
+                options.Needle,
+                compareOptions,
+                out var matched);
 
             if (at < 0)
             {
                 break;
             }
 
-            if (!options.WholeWord || IsWholeWord(text, at, options.Needle.Length))
+            at += from;
+
+            // A zero-length match would never advance; treat it as the needle's
+            // length so the scan always moves.
+            if (matched <= 0)
             {
-                found.Add((at, options.Needle.Length));
+                matched = Math.Max(1, options.Needle.Length);
             }
 
-            from = at + 1;
+            if (!options.WholeWord || IsWholeWord(text, at, matched))
+            {
+                found.Add((at, matched));
+                from = at + matched;
+            }
+            else
+            {
+                from = at + 1;
+            }
         }
 
         return found;

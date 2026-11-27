@@ -65,25 +65,64 @@ public static class AfmPfmReader
         var baseName = Path.GetFileNameWithoutExtension(fontPath);
         var folder = Path.GetDirectoryName(fontPath) ?? "";
 
+        // BOTH are read, and merged. This used to return on the first .pfm it
+        // found and never look for the .afm - and a PFM header carries no
+        // per-glyph widths at all, so for every font that ships .pfb + .pfm +
+        // .afm together, which is the ordinary Windows Type 1 bundle, the AFM
+        // widths were never read (IA-203). Type1Converter's own comment states
+        // the policy - "an AFM's widths win over the charstring's, because an
+        // AFM is the font's published metrics and hsbw is sometimes rounded" -
+        // and the code did the opposite in the common case.
+        //
+        // The two files carry complementary information: the PFM has the
+        // Windows family name and the style bits, the AFM has the widths and
+        // the vertical metrics. The PFM wins where they overlap, because its
+        // family name is the one that makes Regular, Bold and Italic group
+        // into one family.
+        //
         // Case matters on the extension in practice: a font shipped as
         // NAME.PFB often has name.pfm beside it.
-        foreach (var extension in new[] { ".pfm", ".PFM", ".Pfm" })
+        var pfm = Read(".pfm", ".PFM", ".Pfm", bytes => ReadPfm(bytes));
+        var afm = Read(".afm", ".AFM", ".Afm", bytes => ReadAfm(bytes));
+
+        if (pfm is null)
         {
-            if (sibling(Path.Combine(folder, baseName + extension)) is { } pfm)
-            {
-                return ReadPfm(pfm);
-            }
+            return afm;
         }
 
-        foreach (var extension in new[] { ".afm", ".AFM", ".Afm" })
+        if (afm is null)
         {
-            if (sibling(Path.Combine(folder, baseName + extension)) is { } afm)
-            {
-                return ReadAfm(afm);
-            }
+            return pfm;
         }
 
-        return null;
+        return pfm with
+        {
+            Widths = afm.Widths,
+            Ascender = pfm.Ascender ?? afm.Ascender,
+            Descender = pfm.Descender ?? afm.Descender,
+            ItalicAngle = pfm.ItalicAngle ?? afm.ItalicAngle,
+            FullName = pfm.FullName ?? afm.FullName,
+            FamilyName = pfm.FamilyName ?? afm.FamilyName,
+            WeightClass = pfm.WeightClass ?? afm.WeightClass,
+            IsFixedPitch = pfm.IsFixedPitch ?? afm.IsFixedPitch,
+        };
+
+        Metrics? Read(
+            string lower,
+            string upper,
+            string mixed,
+            Func<byte[], Metrics?> read)
+        {
+            foreach (var extension in new[] { lower, upper, mixed })
+            {
+                if (sibling(Path.Combine(folder, baseName + extension)) is { } bytes)
+                {
+                    return read(bytes);
+                }
+            }
+
+            return null;
+        }
     }
 
     /// <summary>
@@ -237,15 +276,29 @@ public static class AfmPfmReader
 
         var name = weight.Trim();
 
-        // Ordered longest-first, so "Extra Light" is not read as "Light" and
-        // "Semibold" is not read as "Bold".
+        // A compound name comes before its components, so "Extra Light" is not
+        // read as "Light" and "Semibold" is not read as "Bold". That is the
+        // invariant, and it is not "ordered longest-first", which this comment
+        // used to claim and the table never satisfied - "extralight" (10)
+        // precedes "extra light" (11), and "semibold" (8) precedes
+        // "extra bold" (10). A maintainer who trusted the old wording and
+        // re-sorted by length would have broken it (IA-120).
+        //
+        // The synonym pairs agree, as the OS/2 convention has them: ExtraLight
+        // and UltraLight are both 200, ExtraBold and UltraBold both 800. They
+        // used to differ by two classes, so Helvetica-UltraLight and
+        // Helvetica-ExtraLight sorted apart in the font picker. And "demi" on
+        // its own is here, because KnownStyle calls it SemiBold while this
+        // table had only "demibold" and returned 400 - two code paths
+        // disagreeing about one font.
         (string Name, int Class)[] table =
         [
-            ("ultralight", 100), ("extralight", 200), ("extra light", 200), ("ultra light", 100),
+            ("ultralight", 200), ("extralight", 200), ("extra light", 200), ("ultra light", 200),
             ("semilight", 300), ("semibold", 600), ("demibold", 600), ("demi bold", 600),
-            ("extrabold", 800), ("extra bold", 800), ("ultrabold", 900), ("ultra bold", 900),
+            ("extrabold", 800), ("extra bold", 800), ("ultrabold", 800), ("ultra bold", 800),
             ("thin", 100), ("light", 300), ("book", 400), ("regular", 400), ("normal", 400),
-            ("roman", 400), ("medium", 500), ("bold", 700), ("heavy", 900), ("black", 900),
+            ("roman", 400), ("medium", 500), ("semi", 600), ("demi", 600), ("bold", 700),
+            ("heavy", 900), ("black", 900),
         ];
 
         foreach (var (candidate, weightClass) in table)

@@ -137,11 +137,23 @@ internal static class TableCommands
             var index = group.Rows.IndexOf(row);
             var at = above ? index : index + 1;
 
-            // As many cells as the table is wide, so the new row lines up with
-            // the others however they are merged.
+            // Worked out before the row exists, because the grid describes the
+            // table as it is now.
+            var crossing = grid.CellsCrossing(at).ToList();
+
+            // How many of the new row's columns those grown spans will occupy.
+            // Counted by ColumnSpan, not one per cell: the old code removed
+            // exactly one cell per spanning cell, so a merged cell that was
+            // also wide left the new row with too many cells and pushed the
+            // rest out of their columns.
+            var covered = crossing.Sum(c => Math.Max(1, c.ColumnSpan));
+
+            // As many cells as the table is wide, less the columns already
+            // covered from above, so the new row lines up with the others
+            // however they are merged.
             var fresh = new TableRow();
 
-            for (var c = 0; c < grid.Columns; c++)
+            for (var c = 0; c < Math.Max(0, grid.Columns - covered); c++)
             {
                 fresh.Cells.Add(NewCell(HasBorders(cell)));
             }
@@ -155,18 +167,11 @@ internal static class TableCommands
                 group.Rows.Insert(at, fresh);
             }
 
-            // A cell above whose RowSpan reached across the new row has to grow
-            // by one, or the table loses a column's worth of width at that row.
-            foreach (var spanning in grid.CellsCrossing(at, above))
+            // A cell whose RowSpan reaches across the new row has to grow by
+            // one, or the table loses a column's worth of width at that row.
+            foreach (var spanning in crossing)
             {
                 spanning.RowSpan++;
-
-                // That cell now covers the new row, so the new row needs one
-                // fewer cell of its own.
-                if (fresh.Cells.Count > 0)
-                {
-                    fresh.Cells.RemoveAt(fresh.Cells.Count - 1);
-                }
             }
         }
         finally
@@ -348,6 +353,17 @@ internal static class TableCommands
                 else
                 {
                     row.Cells.Remove(target);
+
+                    // A row with no cells left renders as nothing, and
+                    // CellCovering derives a row's index from row.Cells[0] -
+                    // so it can never find that row again and every later
+                    // column operation skips it permanently, leaving the table
+                    // quietly malformed in the saved file (IA-090). Reachable
+                    // where merges have left the rows with unequal cell counts.
+                    if (row.Cells.Count == 0 && GroupOf(row) is { } group)
+                    {
+                        group.Rows.Remove(row);
+                    }
                 }
             }
 
@@ -410,8 +426,18 @@ internal static class TableCommands
     // -------------------------------------------------------------- merge ---
 
     /// <summary>Whether the selection covers more than one cell of one table.</summary>
+    /// <remarks>
+    /// Answered from the two corners rather than by listing the cells between
+    /// them: this runs on every input event, and it used to build the whole
+    /// table's grid each time (IA-144). Two different corners in one table is
+    /// the same answer as "more than one cell", because that is how
+    /// <see cref="SelectedCells"/> derives its list.
+    /// </remarks>
     internal static bool CanMerge(RichTextBox editor) =>
-        editor is not null && SelectedCells(editor).Count > 1;
+        editor is not null
+        && SelectedCorners(editor) is var (anchor, tail)
+        && !ReferenceEquals(anchor, tail)
+        && ReferenceEquals(TableOf(anchor), TableOf(tail));
 
     /// <summary>
     /// Merges the selected cells into one, keeping their content
@@ -607,7 +633,7 @@ internal static class TableCommands
 
                     if (on)
                     {
-                        each.BorderBrush = new SolidColorBrush(Colors.Gray);
+                        each.BorderBrush = GridLineBrush;
                     }
                 }
             }
@@ -724,7 +750,28 @@ internal static class TableCommands
         internal TableCell? From { get; set; }
 
         internal TableCell? To { get; set; }
+
+        /// <summary>
+        /// The selection the drag left behind, as offsets from the start of the
+        /// document.
+        /// </summary>
+        /// <remarks>
+        /// So that the corners can be recognised as stale. They were only ever
+        /// reset by the next mouse-down, and SelectedCells preferred them over
+        /// WPF's actual selection whenever the two differed - so after a
+        /// drag-select, extending the selection with Shift+arrows or Ctrl+A and
+        /// choosing Merge Cells merged the two cells from the finished drag
+        /// rather than what was selected and highlighted (IA-144).
+        /// </remarks>
+        internal int SelectionStart { get; set; } = -1;
+
+        /// <summary>See <see cref="SelectionStart"/>.</summary>
+        internal int SelectionEnd { get; set; } = -1;
     }
+
+    /// <summary>A pointer as an offset from the start of the document.</summary>
+    private static int OffsetOf(RichTextBox editor, TextPointer pointer) =>
+        editor.Document.ContentStart.GetOffsetToPosition(pointer);
 
     /// <summary>Records where a drag started. Called on mouse down.</summary>
     internal static void BeginDrag(RichTextBox editor, TextPointer? at)
@@ -745,28 +792,44 @@ internal static class TableCommands
         if (Drags.TryGetValue(editor, out var corners) && corners.From is not null)
         {
             corners.To = CellAt(at);
+            corners.SelectionStart = OffsetOf(editor, editor.Selection.Start);
+            corners.SelectionEnd = OffsetOf(editor, editor.Selection.End);
         }
     }
 
-    internal static List<TableCell> SelectedCells(RichTextBox editor)
+    /// <summary>
+    /// The two corners the selection spans, or null when it is not in a table.
+    /// </summary>
+    /// <remarks>
+    /// Split out of <see cref="SelectedCells"/> so <see cref="CanMerge"/> can
+    /// answer "are two or more cells selected" without building a grid.
+    /// CanMerge is a CanExecute predicate, and WPF requeries CanExecute after
+    /// every input event, so from the first multi-cell drag onwards every
+    /// keystroke anywhere in the document ran <c>Grid.Of</c> over the whole
+    /// table - a full grid rebuild per keypress, which is exactly the
+    /// per-keystroke work Section 2.1 forbids (IA-144).
+    /// </remarks>
+    private static (TableCell Anchor, TableCell Tail)? SelectedCorners(RichTextBox editor)
     {
         var start = editor.Selection.Start;
         var end = editor.Selection.End;
 
         if (CellAt(start) is not { } anchor)
         {
-            return [];
+            return null;
         }
 
-        // What the mouse actually swept, where there was a mouse.
+        // What the mouse actually swept - where there was a mouse, AND the
+        // selection is still the one the mouse left behind (IA-144).
         if (Drags.TryGetValue(editor, out var drag)
             && drag is { From: { } from, To: { } to }
-            && !ReferenceEquals(from, to)
+            && drag.SelectionStart == OffsetOf(editor, start)
+            && drag.SelectionEnd == OffsetOf(editor, end)
             && RowOf(from) is not null
             && RowOf(to) is not null
             && ReferenceEquals(TableOf(from), TableOf(to)))
         {
-            return Grid.Of(TableOf(from)).Rectangle(from, to);
+            return (from, to);
         }
 
         // Asking the table which of its cells overlap the range, rather than
@@ -774,16 +837,27 @@ internal static class TableCommands
         // selection that crosses cells, and its End can come back positioned
         // on the row rather than inside the last cell - so reading the two
         // ends found one cell where two were selected, and Merge did nothing.
-        var table = TableOf(anchor);
-
+        //
         // The far end of the selection, which WPF sometimes normalises to a
         // position on the row rather than inside the last cell - so when the
         // cast comes back empty the last cell before it is used instead.
         var tail = CellAt(end)
-                   ?? AllRows(table)
+                   ?? AllRows(TableOf(anchor))
                        .SelectMany(r => r.Cells)
                        .LastOrDefault(cell => cell.ContentStart.CompareTo(end) <= 0)
                    ?? anchor;
+
+        return (anchor, tail);
+    }
+
+    internal static List<TableCell> SelectedCells(RichTextBox editor)
+    {
+        if (SelectedCorners(editor) is not var (anchor, tail))
+        {
+            return [];
+        }
+
+        var table = TableOf(anchor);
 
         if (ReferenceEquals(anchor, tail))
         {
@@ -816,6 +890,24 @@ internal static class TableCommands
     /// </summary>
     internal static TableRowGroup? GroupOf(TableRow? row) => row?.Parent as TableRowGroup;
 
+    /// <summary>
+    /// The grey a table's grid lines are drawn in, frozen and shared.
+    /// </summary>
+    /// <remarks>
+    /// An unfrozen <c>SolidColorBrush</c> was allocated per cell, so showing
+    /// the grid on a maximum-size table made up to 32,000 of them, each one
+    /// also carrying change notification nothing listens to (IA-092).
+    /// </remarks>
+    private static readonly SolidColorBrush GridLineBrush = Frozen(Colors.Gray);
+
+    private static SolidColorBrush Frozen(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+
+        return brush;
+    }
+
     internal static WpfTable TableOf(TableCell cell) =>
         GroupOf(RowOf(cell))?.Parent as WpfTable
         ?? throw new InvalidOperationException("a table cell with no table above it");
@@ -841,7 +933,7 @@ internal static class TableCommands
 
         if (borders)
         {
-            cell.BorderBrush = new SolidColorBrush(Colors.Gray);
+            cell.BorderBrush = GridLineBrush;
         }
 
         return cell;
@@ -894,15 +986,21 @@ internal static class TableCommands
 
                     grid._at[cell] = (r, column);
 
-                    for (var dr = 0; dr < Math.Max(1, cell.RowSpan); dr++)
+                    // Bounded. These spans come from the document, and the two
+                    // loops below allocate a square per claimed cell: a crafted
+                    // span of a billion is not a wide cell, it is a hang.
+                    var rowSpan = Span(cell.RowSpan);
+                    var columnSpan = Span(cell.ColumnSpan);
+
+                    for (var dr = 0; dr < rowSpan; dr++)
                     {
-                        for (var dc = 0; dc < Math.Max(1, cell.ColumnSpan); dc++)
+                        for (var dc = 0; dc < columnSpan; dc++)
                         {
                             grid.Claim(r + dr, column + dc, cell);
                         }
                     }
 
-                    column += Math.Max(1, cell.ColumnSpan);
+                    column += columnSpan;
                 }
             }
 
@@ -912,6 +1010,10 @@ internal static class TableCommands
 
             return grid;
         }
+
+        /// <summary>A span clamped to something a real table could have.</summary>
+        private static int Span(int declared) =>
+            Math.Clamp(declared, 1, ScratchpadLite.Core.Formats.Limits.MaxTableSpan);
 
         internal int? ColumnOf(TableCell cell) =>
             _at.TryGetValue(cell, out var at) ? at.Column : null;
@@ -966,21 +1068,26 @@ internal static class TableCommands
         /// <summary>
         /// Cells whose row span would be cut in two by a row inserted here.
         /// </summary>
-        internal IEnumerable<TableCell> CellsCrossing(int insertedAt, bool above)
+        /// <summary>
+        /// The cells whose vertical span a row inserted at
+        /// <paramref name="insertedAt"/> would cut through.
+        /// </summary>
+        /// <remarks>
+        /// One rule for both directions: the new row lands strictly inside a
+        /// cell's extent when the cell starts above the insertion point and
+        /// reaches at least to it. <paramref name="insertedAt"/> already
+        /// carries the difference between above and below, so the boundary does
+        /// not need adjusting - and adjusting it was wrong twice over for
+        /// Insert Row Below. It excluded the caret's OWN row, so a cell merged
+        /// downwards from the caret never grew; and it included cells that
+        /// merely ended at the caret's row, which the new row sits after, so
+        /// those grew when they should not have.
+        /// </remarks>
+        internal IEnumerable<TableCell> CellsCrossing(int insertedAt)
         {
-            // A row inserted above the caret's row splits any span that starts
-            // earlier and reaches at least this far; one inserted below splits
-            // a span that reaches past it.
-            var boundary = above ? insertedAt : insertedAt - 1;
-
             foreach (var (cell, at) in _at)
             {
-                if (at.Row >= boundary)
-                {
-                    continue;
-                }
-
-                if (at.Row + Math.Max(1, cell.RowSpan) - 1 >= boundary)
+                if (at.Row < insertedAt && at.Row + Math.Max(1, cell.RowSpan) - 1 >= insertedAt)
                 {
                     yield return cell;
                 }

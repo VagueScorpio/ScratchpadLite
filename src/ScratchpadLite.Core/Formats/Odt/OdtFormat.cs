@@ -13,7 +13,7 @@ namespace ScratchpadLite.Core.Formats.Odt;
 /// says so and says the check is done by hand, because the app neither uses
 /// nor tests against LibreOffice.
 /// </remarks>
-public sealed class OdtFormat : IFormatHandler
+public sealed class OdtFormat : IFormatHandler, IStyledFormat, IPackagedFormat
 {
     public StyleSheet Styles { get; set; } = StyleSheet.Default;
 

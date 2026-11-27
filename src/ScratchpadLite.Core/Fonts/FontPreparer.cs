@@ -58,7 +58,17 @@ public static class FontPreparer
     {
         ArgumentNullException.ThrowIfNull(index);
 
-        var found = FontScanner.Scan(fontDir, ct);
+        // The index is handed in so a file whose size and timestamp are
+        // unchanged keeps the kind it was given last time, instead of being
+        // opened again (IA-171).
+        var found = FontScanner.Scan(
+            fontDir,
+            ct,
+            (relative, length, modified) => index.Find(relative) is { } entry
+                                            && entry.Length == length
+                                            && entry.ModifiedUtc == modified
+                ? entry.Kind
+                : null);
 
         // A .zip is one file on disk but many entries in the index, so the
         // "what is present" list has to be built from the expanded view.
@@ -136,7 +146,7 @@ public static class FontPreparer
             {
                 index.Put(entry);
 
-                if (entry.SourcePath != file.RelativePath)
+                if (!string.Equals(entry.SourcePath, file.RelativePath, StringComparison.OrdinalIgnoreCase))
                 {
                     present.Add(entry.SourcePath);
                 }
@@ -153,13 +163,21 @@ public static class FontPreparer
             }
         }
 
-        MarkDuplicates(index);
-
+        // Pruned BEFORE duplicates are marked, not after.
+        //
+        // Marking first compared each font against entries for files that are
+        // no longer on disk. So deleting one of two copies left the survivor
+        // still marked as the duplicate of something that had gone, and the
+        // font disappeared from the picker - coming back two launches later,
+        // once pruning had caught up. From the user's side that is a font that
+        // vanishes when they tidy up and returns for no reason they can see.
         var released = index.PruneMissing(present);
         foreach (var cacheFile in released)
         {
             FontCache.Remove(cacheFile);
         }
+
+        MarkDuplicates(index);
 
         if (work.Count > 0)
         {
@@ -203,7 +221,7 @@ public static class FontPreparer
             {
                 Limits.CheckFileSize(file.Path, Limits.MaxFontFileBytes);
             }
-            catch (FileTooLargeException ex)
+            catch (ContentRefusedException ex)
             {
                 return [Card(file, FontStatus.Skipped, ex.Message)];
             }
@@ -236,9 +254,12 @@ public static class FontPreparer
                 // font inside it.
                 if (file.Kind == FontFileKind.MacResource)
                 {
-                    return PrepareMacContainer(file, bytes);
+                    return PrepareMacContainer(file, bytes, perFile.Token);
                 }
 
+                // perFile.Token, not nothing. The limit was applied to every
+                // file and then only handed to the zip path, so for every other
+                // decoder the documented ten seconds did not exist.
                 return
                 [
                     PrepareBytes(
@@ -247,7 +268,8 @@ public static class FontPreparer
                         bytes,
                         file.Length,
                         file.ModifiedUtc,
-                        SiblingOnDisk(file.Path))
+                        SiblingsOnDisk(file.Path),
+                        perFile.Token)
                 ];
             }
             finally
@@ -309,7 +331,7 @@ public static class FontPreparer
                 }
             });
         }
-        catch (Exception ex) when (ex is FileTooLargeException or InvalidDataException)
+        catch (Exception ex) when (ex is ContentRefusedException or InvalidDataException)
         {
             return [Card(file, FontStatus.Skipped, ex.Message)];
         }
@@ -318,7 +340,7 @@ public static class FontPreparer
         // an unchanged zip can be skipped by size and timestamp next launch.
         cards.Insert(
             0,
-            Card(file, FontStatus.Loaded, $"{fonts} fonts inside") with { CachedFile = "", Families = [] });
+            Card(file, FontStatus.Loaded, Plural(fonts)) with { CachedFile = "", Families = [] });
 
         return cards;
     }
@@ -333,7 +355,8 @@ public static class FontPreparer
         ArraySegment<byte> bytes,
         long sourceLength,
         DateTime modifiedUtc,
-        Func<string, byte[]?> sibling)
+        SiblingFiles siblings,
+        CancellationToken ct = default)
     {
         FontIndex.Entry Fail(FontStatus status, string message) =>
             new(indexPath, sourceLength, modifiedUtc, "", "", [], status == FontStatus.Failed ? message : null)
@@ -359,7 +382,7 @@ public static class FontPreparer
                 // when the font it belongs to is sitting next to it - saying
                 // "the outline file is missing" about a pair that is complete
                 // sends the user looking for something they already have.
-                var outline = OutlineBeside(indexPath, sibling);
+                var outline = OutlineBeside(indexPath, siblings.Exists);
 
                 return outline is null
                     ? Fail(
@@ -372,6 +395,9 @@ public static class FontPreparer
 
         ReadOnlyMemory<byte> sfnt;
         var converted = false;
+
+        // Anything extra the conversion wants the Font Report to say.
+        string? note = null;
 
         try
         {
@@ -414,13 +440,32 @@ public static class FontPreparer
                     break;
 
                 case FontFileKind.Type1:
+                {
                     // The only converter that needs more than the font file:
                     // a .pfm or .afm beside it carries the Windows family name
                     // and the style bits, which is what makes Regular, Bold and
                     // Italic group into one family (Section 6.6.3).
-                    sfnt = Type1.Type1Converter.Convert(bytes.AsSpan(), indexPath, sibling).Sfnt;
+                    var result = Type1.Type1Converter.Convert(
+                        bytes.AsSpan(), indexPath, siblings.Read, ct);
+
+                    sfnt = result.Sfnt;
                     converted = true;
+
+                    // Said out loud. The interpreter never throws for a bad
+                    // charstring - carrying on is right, since losing a whole
+                    // font for one bad glyph would be worse - but it used to
+                    // say nothing either, so a font with truncated charstrings
+                    // rendered partially wrong glyphs under a report line that
+                    // read "Converted" (IA-206).
+                    if (result.GlyphsIncomplete > 0)
+                    {
+                        note = result.GlyphsIncomplete == 1
+                            ? "1 glyph was incomplete"
+                            : $"{result.GlyphsIncomplete} glyphs were incomplete";
+                    }
+
                     break;
+                }
 
                 default:
                     // No conversion: the font goes to the cache exactly as it
@@ -429,7 +474,7 @@ public static class FontPreparer
                     break;
             }
         }
-        catch (Exception ex) when (ex is FontFormatException or FileTooLargeException)
+        catch (Exception ex) when (ex is FontFormatException or ContentRefusedException)
         {
             return Fail(FontStatus.Unsupported, ex.Message);
         }
@@ -442,7 +487,7 @@ public static class FontPreparer
             // pipeline calls for.
             info = FontInspector.Read(sfnt.Span);
         }
-        catch (Exception ex) when (ex is FontFormatException or FileTooLargeException)
+        catch (Exception ex) when (ex is FontFormatException or ContentRefusedException)
         {
             return Fail(FontStatus.Failed, ex.Message);
         }
@@ -481,7 +526,8 @@ public static class FontPreparer
             HasLatinLetters = info.HasLatinLetters,
             IsVariable = info.IsVariable,
             GlyphCount = info.GlyphCount,
-            Message = converted ? $"Converted ({Describe(kind)} → OpenType)" : "Loaded",
+            Message = (converted ? $"Converted ({Describe(kind)} → OpenType)" : "Loaded")
+                      + (note is null ? "" : $" - {note}"),
         };
     }
 
@@ -555,8 +601,22 @@ public static class FontPreparer
     /// saving available for the asking, which is exactly the kind the rule
     /// means to take.
     /// <para>
-    /// It runs on the preparation thread, which is below normal priority and
-    /// has no deadline, so the pause costs the user nothing.
+    /// The pause is NOT free, and this remark used to say it was: "it runs on
+    /// the preparation thread, which is below normal priority and has no
+    /// deadline, so the pause costs the user nothing". A blocking collection
+    /// suspends every managed thread in the process, the WPF dispatcher
+    /// included, and thread priority has no bearing on that - so the user got a
+    /// stop-the-world pause, hundreds of milliseconds on a large heap with LOH
+    /// compaction being the expensive part, quite possibly while typing
+    /// (IA-168).
+    /// </para>
+    /// <para>
+    /// The collection is non-blocking now: the request is made and the runtime
+    /// does the work on its own threads, concurrently, which is what a
+    /// background saving of memory should look like. LOH compaction is still
+    /// asked for, since that is where the 400 MB to 450 MB figure above came
+    /// from, and CompactOnce applies to whichever collection the runtime does
+    /// next rather than forcing one of its own.
     /// </para>
     /// </remarks>
     private static void ReleaseMemoryAfterBurst()
@@ -564,12 +624,18 @@ public static class FontPreparer
         System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
             System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
 
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: false, compacting: true);
 
         // Logged because the two numbers mean different things and the
         // difference is the whole question: managed is what is still referenced,
         // committed is what the runtime has not handed back to Windows. A big
         // gap is the runtime keeping empty segments, not a leak.
+        //
+        // Since the collection above is non-blocking, these figures describe
+        // the heap at the end of the burst rather than after the release - the
+        // "before" number, which is the one worth having anyway. Reading the
+        // "after" number would mean waiting for the collection, which is the
+        // pause this stopped taking.
         var info = GC.GetGCMemoryInfo();
 
         Log.Info(
@@ -582,7 +648,7 @@ public static class FontPreparer
     /// The Type 1 outline file a metrics file belongs to, or null when there
     /// is none beside it.
     /// </summary>
-    private static string? OutlineBeside(string metricsPath, Func<string, byte[]?> sibling)
+    private static string? OutlineBeside(string metricsPath, Func<string, bool> exists)
     {
         var folder = Path.GetDirectoryName(metricsPath) ?? "";
         var baseName = Path.GetFileNameWithoutExtension(metricsPath);
@@ -591,7 +657,7 @@ public static class FontPreparer
         {
             var candidate = baseName + extension;
 
-            if (sibling(Path.Combine(folder, candidate)) is not null)
+            if (exists(Path.Combine(folder, candidate)))
             {
                 return candidate;
             }
@@ -618,34 +684,69 @@ public static class FontPreparer
     /// Reads a file next to a font on disk, for the Type 1 converter's .pfm
     /// and .afm lookup.
     /// </summary>
-    private static Func<string, byte[]?> SiblingOnDisk(string fontPath)
+    private static SiblingFiles SiblingsOnDisk(string fontPath)
     {
         var folder = Path.GetDirectoryName(fontPath) ?? "";
 
-        return wanted =>
-        {
-            try
-            {
-                var name = Path.GetFileName(wanted);
+        // The folder is listed once, on the first lookup, and both questions
+        // are answered from the result. It used to be enumerated afresh on
+        // every call - four times per metrics file, from OutlineBeside alone
+        // (IA-167). Matched case-insensitively, because a font shipped as
+        // NAME.PFB routinely has name.pfm beside it.
+        Dictionary<string, string>? byName = null;
 
-                // Matched case-insensitively by scanning the folder, because a
-                // font shipped as NAME.PFB routinely has name.pfm beside it.
-                foreach (var candidate in Directory.EnumerateFiles(folder))
+        string? Locate(string wanted)
+        {
+            if (byName is null)
+            {
+                byName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                try
                 {
-                    if (string.Equals(Path.GetFileName(candidate), name, StringComparison.OrdinalIgnoreCase))
+                    foreach (var candidate in Directory.EnumerateFiles(folder))
                     {
-                        return File.ReadAllBytes(candidate);
+                        byName.TryAdd(Path.GetFileName(candidate), candidate);
                     }
                 }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // No metrics file is not an error: the converter falls back to
-                // splitting the PostScript name.
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // An unreadable folder is the same as one with nothing in
+                    // it: no metrics file is not an error, since the converter
+                    // falls back to splitting the PostScript name.
+                }
             }
 
-            return null;
-        };
+            return byName.GetValueOrDefault(Path.GetFileName(wanted));
+        }
+
+        return new SiblingFiles(
+            wanted =>
+            {
+                if (Locate(wanted) is not { } candidate)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    // Capped like the font itself. MaxFontFileBytes guards
+                    // the .pfb; the .afm or .pfm beside it was read whole
+                    // with no limit at all, so a 10 KB font could bring a
+                    // 2 GB sidecar in with it.
+                    Limits.CheckFileSize(candidate, Limits.MaxFontFileBytes);
+
+                    return File.ReadAllBytes(candidate);
+                }
+                catch (Exception ex) when (ex is IOException
+                                              or UnauthorizedAccessException
+                                              or ContentRefusedException)
+                {
+                    // An oversized or unreadable metrics file is treated as a
+                    // missing one rather than failing the font.
+                    return null;
+                }
+            },
+            wanted => Locate(wanted) is not null);
     }
 
     /// <summary>
@@ -658,7 +759,8 @@ public static class FontPreparer
     /// </remarks>
     private static IReadOnlyList<FontIndex.Entry> PrepareMacContainer(
         FontScanner.Found file,
-        ArraySegment<byte> bytes)
+        ArraySegment<byte> bytes,
+        CancellationToken ct = default)
     {
         MacFontExtractor.Extracted extracted;
 
@@ -690,7 +792,7 @@ public static class FontPreparer
             var path = $"{file.RelativePath}{ZipFontSource.EntrySeparator}{++index}";
 
             cards.Add(PrepareBytes(
-                path, FontFileKind.Direct, sfnt, sfnt.Length, file.ModifiedUtc, _ => null));
+                path, FontFileKind.Direct, sfnt, sfnt.Length, file.ModifiedUtc, SiblingFiles.None, ct));
         }
 
         foreach (var pfb in extracted.Type1Pfb)
@@ -698,7 +800,7 @@ public static class FontPreparer
             var path = $"{file.RelativePath}{ZipFontSource.EntrySeparator}{++index}";
 
             cards.Add(PrepareBytes(
-                path, FontFileKind.Type1, pfb, pfb.Length, file.ModifiedUtc, _ => null));
+                path, FontFileKind.Type1, pfb, pfb.Length, file.ModifiedUtc, SiblingFiles.None, ct));
         }
 
         return cards;
@@ -720,7 +822,7 @@ public static class FontPreparer
     private static string Explain(Exception ex) => ex switch
     {
         FontFormatException => ex.Message,
-        FileTooLargeException => ex.Message,
+        ContentRefusedException => ex.Message,
         IOException => $"the file could not be read ({ex.Message})",
         UnauthorizedAccessException => "the file could not be opened",
         _ => $"{ex.GetType().Name}: {ex.Message}",

@@ -48,7 +48,7 @@ public partial class ParagraphDialog : Window
     {
         InitializeComponent();
 
-        Show(new FormatCommands.ParagraphLook());
+        Describe(new FormatCommands.ParagraphLook());
 
         Loaded += (_, _) => AlignBox.Focus();
     }
@@ -57,7 +57,7 @@ public partial class ParagraphDialog : Window
     internal FormatCommands.ParagraphLook Result { get; private set; } = new();
 
     /// <summary>Fills the dialog from what the selected paragraphs have in common.</summary>
-    internal void Show(FormatCommands.ParagraphLook look)
+    internal void Describe(FormatCommands.ParagraphLook look)
     {
         ArgumentNullException.ThrowIfNull(look);
 
@@ -86,13 +86,27 @@ public partial class ParagraphDialog : Window
         };
     }
 
+    /// <summary>
+    /// A measurement for a box, in inches. Blank for "not set" and for WPF's
+    /// auto.
+    /// </summary>
+    /// <remarks>
+    /// NaN is auto, and a blank box is what <c>Commit</c> reads back as "leave
+    /// this alone" - so showing auto as blank is what stops OK writing an
+    /// explicit zero over a margin the user never touched. Line spacing has
+    /// always done this with its own auto; the margins did not, and pressing
+    /// OK collapsed the spacing of every selected paragraph.
+    /// </remarks>
     private static string Inches(double? points) =>
-        points is { } value
+        points is { } value && !double.IsNaN(value)
             ? (value / PointsPerInch).ToString("0.##", CultureInfo.CurrentCulture)
             : "";
 
+    /// <inheritdoc cref="Inches"/>
     private static string Points(double? points) =>
-        points is { } value ? value.ToString("0.##", CultureInfo.CurrentCulture) : "";
+        points is { } value && !double.IsNaN(value)
+            ? value.ToString("0.##", CultureInfo.CurrentCulture)
+            : "";
 
     private void OnOk(object sender, RoutedEventArgs e)
     {

@@ -29,9 +29,56 @@ public class SpellCheckTests
         });
 
         // Section 6.11: UTF-16, one word per line, "#LID 1033" first. Without
-        // the header Windows ignores the file in silence.
+        // the header Windows ignores the file in silence. 1033 is en-US, which
+        // is still what a dictionary with no language gets.
         Assert.StartsWith("#LID 1033", text, StringComparison.Ordinal);
         Assert.Contains("aardvark", text, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The header names the language the words were added in (audit IA-155).
+    /// </summary>
+    /// <remarks>
+    /// It used to be the literal 1033 whatever the document's language was, so
+    /// someone writing in German added a word and Windows filed it under
+    /// English: the word stayed underlined, and adding it again did nothing
+    /// because it was already there under the wrong language.
+    /// </remarks>
+    [Theory]
+    [InlineData("de-DE", 1031)]
+    [InlineData("fr-FR", 1036)]
+    [InlineData("en-GB", 2057)]
+    [InlineData("es-ES", 3082)]
+    public void TheHeaderNamesTheLanguageTheWordWasAddedIn(string language, int expected)
+    {
+        var text = InTempFile(path =>
+        {
+            SpellSupport.Write(path, ["aardvark"], language);
+
+            return File.ReadAllText(path, Encoding.Unicode);
+        });
+
+        Assert.StartsWith(
+            $"#LID {expected}",
+            text,
+            StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("zxx")]                 // the "no language" tag
+    [InlineData("not-a-language")]
+    public void AnUnusableLanguageFallsBackToEnglish(string? language)
+    {
+        var text = InTempFile(path =>
+        {
+            SpellSupport.Write(path, ["aardvark"], language);
+
+            return File.ReadAllText(path, Encoding.Unicode);
+        });
+
+        Assert.StartsWith("#LID 1033", text, StringComparison.Ordinal);
     }
 
     [Fact]

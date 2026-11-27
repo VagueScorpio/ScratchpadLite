@@ -59,11 +59,29 @@ public static class IrComparer
         _ => false,
     };
 
+    /// <summary>
+    /// The one empty inline list both sides of a paragraph comparison are given.
+    /// </summary>
+    /// <remarks>
+    /// The record's synthesised equality compares <c>IReadOnlyList&lt;Inline&gt;</c>
+    /// by reference, so blanking the list on both sides only works if both
+    /// blanks are the same instance. Two <c>[]</c> expressions are, today,
+    /// because Roslyn lowers an empty collection expression targeting an array
+    /// to <c>Array.Empty&lt;T&gt;()</c> - a dependency nothing stated, and one
+    /// a future lowering that emitted <c>new T[0]</c> would break, making every
+    /// paragraph compare unequal (IA-066). Naming the instance removes the
+    /// dependency rather than documenting it.
+    /// </remarks>
+    private static readonly IReadOnlyList<Inline> NoInlines = Array.Empty<Inline>();
+
+    /// <summary>The same thing for image bytes. See <see cref="NoInlines"/>.</summary>
+    private static readonly byte[] NoBytes = Array.Empty<byte>();
+
     private static bool SameParagraph(Paragraph a, Paragraph b) =>
         // The record comparison covers every scalar property. Only the list
-        // needs doing by hand, and "with { Inlines = [] }" is the trick that
-        // stops the reference comparison spoiling it.
-        a with { Inlines = [] } == b with { Inlines = [] }
+        // needs doing by hand, and blanking it on both sides is what stops the
+        // reference comparison spoiling it.
+        a with { Inlines = NoInlines } == b with { Inlines = NoInlines }
         && SameInlines(a.Inlines, b.Inlines);
 
     private static bool SameTable(Table a, Table b)
@@ -73,7 +91,10 @@ public static class IrComparer
             return false;
         }
 
-        if (a.ColWidthsPt is null != (b.ColWidthsPt is null))
+        // Both sides parenthesised. `is` binds tighter than `!=`, so the old
+        // form was correct and could not be read confidently in one pass
+        // (IA-066).
+        if ((a.ColWidthsPt is null) != (b.ColWidthsPt is null))
         {
             return false;
         }
@@ -134,7 +155,8 @@ public static class IrComparer
         // Image bytes are the point of an ImageRun and the record would compare
         // the array by reference, so they are compared by content.
         (ImageRun x, ImageRun y) =>
-            x with { Data = [] } == y with { Data = [] } && x.Data.AsSpan().SequenceEqual(y.Data),
+            x with { Data = NoBytes } == y with { Data = NoBytes }
+            && x.Data.AsSpan().SequenceEqual(y.Data),
 
         _ => false,
     };

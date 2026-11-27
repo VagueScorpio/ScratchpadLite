@@ -35,6 +35,29 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 
+  <!-- app.manifest carries a second version number, and it sat at 1.0.0.0 for
+       eleven releases against CLAUDE.md's "one version, one place" rule
+       (IA-217). Windows side-by-side requires the attribute, so it cannot
+       simply be deleted, and MSBuild cannot rewrite the manifest in place
+       without a scripted step the build does not otherwise need. The next best
+       thing is that it can never drift again: the build fails, before the tests
+       run, if the manifest disagrees with Directory.Build.props. Mostly inert
+       for a non-side-by-side app, which is why nobody noticed - but a constant
+       defined twice with two values is the thing the rule exists to prevent. -->
+  <Target Name="CheckManifestVersion" BeforeTargets="PrepareForBuild">
+    <PropertyGroup>
+      <_VersionParts>$([System.String]::Copy('$(Version)').Split('.').Length)</_VersionParts>
+    </PropertyGroup>
+    <Error Condition="'$(_VersionParts)' != '2'"
+           Text="&lt;Version&gt; is '$(Version)'. This check assumes the project's two-part form (1.12); widen it before using another." />
+    <PropertyGroup>
+      <_ExpectedManifestVersion>$([System.Version]::Parse('$(Version).0.0').ToString(4))</_ExpectedManifestVersion>
+      <_ManifestText>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)\app.manifest'))</_ManifestText>
+    </PropertyGroup>
+    <Error Condition="!$(_ManifestText.Contains('&lt;assemblyIdentity version=&quot;$(_ExpectedManifestVersion)&quot;'))"
+           Text="app.manifest does not carry version $(_ExpectedManifestVersion). Directory.Build.props says $(Version); set the manifest's assemblyIdentity version to $(_ExpectedManifestVersion)." />
+  </Target>
+
   <ItemGroup>
     <ProjectReference Include="..\ScratchpadLite.Core\ScratchpadLite.Core.csproj" />
   </ItemGroup>

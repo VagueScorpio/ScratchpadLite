@@ -2,6 +2,7 @@ using System.IO;
 using System.Printing;
 using System.Windows;
 using System.Windows.Documents;
+using ScratchpadLite.Core.Formats;
 using ScratchpadLite.Core.Model;
 using ScratchpadLite.Core.Platform;
 
@@ -94,7 +95,11 @@ internal static class Printing
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(page);
 
-        var queue = FindPdfPrinter();
+        // The server outlives the queue, and both are disposed here - the queue
+        // used to come back from a server that had already been disposed
+        // (IA-190).
+        using var server = new LocalPrintServer();
+        using var queue = FindPdfPrinter(server);
 
         if (queue is null)
         {
@@ -108,30 +113,49 @@ internal static class Printing
         return Send(dialog, document, documentName, page);
     }
 
-    /// <summary>The Print to PDF queue, or null when it is not installed.</summary>
-    internal static PrintQueue? FindPdfPrinter()
+    /// <summary>
+    /// The Print to PDF queue from <paramref name="server"/>, or null when it
+    /// is not installed.
+    /// </summary>
+    /// <remarks>
+    /// The server is the caller's, and has to be: this used to open one in a
+    /// <c>using</c> of its own and return a queue belonging to it, so the
+    /// server was disposed before the caller had printed anything (IA-190).
+    /// The early return also left every queue enumerated after the match
+    /// undisposed, which in an application meant to be left open all day
+    /// accumulates handles once per PDF export.
+    /// </remarks>
+    internal static PrintQueue? FindPdfPrinter(LocalPrintServer server)
     {
+        ArgumentNullException.ThrowIfNull(server);
+
+        PrintQueue? found = null;
+
         try
         {
-            using var server = new LocalPrintServer();
-
             foreach (var queue in server.GetPrintQueues(
                          [EnumeratedPrintQueueTypes.Local, EnumeratedPrintQueueTypes.Connections]))
             {
-                if (string.Equals(queue.Name, PdfPrinterName, StringComparison.OrdinalIgnoreCase))
+                if (found is null
+                    && string.Equals(queue.Name, PdfPrinterName, StringComparison.OrdinalIgnoreCase))
                 {
-                    return queue;
+                    found = queue;
+                    continue;
                 }
 
+                // Every other queue, including the ones after the match.
                 queue.Dispose();
             }
         }
-        catch (Exception ex) when (ex is PrintQueueException or PrintServerException or PrintSystemException)
+        // PrintQueueException and PrintServerException both derive from
+        // PrintSystemException, so the base alone covers all three; listing
+        // them read as covering more than it did (IA-111).
+        catch (PrintSystemException ex)
         {
             Log.Warn($"the printer list could not be read ({ex.Message})");
         }
 
-        return null;
+        return found;
     }
 
     private static bool Send(
@@ -153,7 +177,7 @@ internal static class Printing
 
             return true;
         }
-        catch (Exception ex) when (ex is PrintSystemException or PrintQueueException or IOException)
+        catch (Exception ex) when (ex is PrintSystemException or IOException)
         {
             Log.Error($"printing {documentName} failed", ex);
 
@@ -272,17 +296,62 @@ internal static class Printing
         _ => PageMediaSizeName.NorthAmericaLetter,
     };
 
-    /// <summary>The paper sizes Section 6.17 offers, in points.</summary>
-    private static readonly Dictionary<string, (double WidthPt, double HeightPt)> Papers = new()
-    {
-        ["Letter"] = (612, 792),
-        ["Legal"] = (612, 1008),
-        ["A4"] = (595.3, 841.9),
-        ["A5"] = (419.5, 595.3),
-    };
+    /// <summary>
+    /// Every paper this app can lay out or print, in points.
+    /// </summary>
+    /// <remarks>
+    /// Tabloid is here even though <see cref="PaperNames"/> does not offer it.
+    /// The IR supports it and both document readers produce it, so a Tabloid
+    /// document can be opened - and without an entry here <c>SizeOf</c> fell
+    /// back to Letter, so it was laid out and printed at the wrong size with
+    /// nothing to say so. Keeping the table complete and the OFFERED list
+    /// short is the difference between what the app understands and what the
+    /// dialog proposes.
+    /// </remarks>
+    // The table that used to be here is PageFacts.Papers, in Core, which is
+    // now the one place a paper size is written down. There were three, and
+    // this copy being short of Tabloid is what made a Tabloid document print
+    // at Letter (IA-236).
 
-    /// <summary>The paper names the Page Setup dialog lists.</summary>
-    internal static IReadOnlyList<string> PaperNames { get; } = [..Papers.Keys];
+    /// <summary>The paper names the Page Setup dialog lists (Section 6.17).</summary>
+    /// <remarks>
+    /// Written out rather than taken from PageFacts.Papers, so that
+    /// completing that table does not silently change what the dialog offers.
+    /// A document whose own paper is not in this list keeps it: the dialog adds
+    /// it for that document.
+    /// </remarks>
+    internal static IReadOnlyList<string> PaperNames { get; } =
+        ["Letter", "Legal", "A4", "A5"];
+
+    /// <summary>
+    /// Whether this app has real dimensions for a paper name.
+    /// </summary>
+    /// <remarks>
+    /// The distinction that matters when a document names a paper the Page
+    /// Setup list does not offer. Tabloid is known - the IR supports it and
+    /// both readers produce it - so a Tabloid document must keep its page size.
+    /// Something like "Executive" is not known, and keeping it would leave the
+    /// document claiming a size that <see cref="SizeOf"/> then renders as
+    /// Letter anyway: worse than falling back honestly.
+    /// </remarks>
+    internal static bool Knows(string? paper) => PageFacts.Knows(paper);
+
+    /// <summary>
+    /// The page size in points, with the orientation applied.
+    /// </summary>
+    /// <remarks>
+    /// In points rather than DIPs, for callers reasoning about the document
+    /// rather than about the screen - Page Setup checking that the margins
+    /// leave any page to write on, for instance.
+    /// </remarks>
+    internal static (double WidthPt, double HeightPt) PageSizePt(PageSetup page)
+    {
+        ArgumentNullException.ThrowIfNull(page);
+
+        var size = SizeOf(page.Paper);
+
+        return page.Landscape ? (size.HeightPt, size.WidthPt) : (size.WidthPt, size.HeightPt);
+    }
 
     internal static double WidthOf(PageSetup page)
     {
@@ -302,6 +371,14 @@ internal static class Printing
         return (page.Landscape ? size.WidthPt : size.HeightPt) * PointsToDip;
     }
 
-    private static (double WidthPt, double HeightPt) SizeOf(string paper) =>
-        Papers.TryGetValue(paper, out var size) ? size : Papers["Letter"];
+    /// <remarks>
+    /// Width is the SHORT side here, because every paper in the table is
+    /// portrait and the caller applies the orientation.
+    /// </remarks>
+    private static (double WidthPt, double HeightPt) SizeOf(string paper)
+    {
+        var (shortPt, longPt) = PageFacts.SizeOf(paper);
+
+        return (shortPt, longPt);
+    }
 }

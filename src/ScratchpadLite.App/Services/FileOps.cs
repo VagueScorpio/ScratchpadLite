@@ -105,10 +105,82 @@ internal static class FileOps
 
             throw ex is SaveException ? ex : Explain(path, ex);
         }
+
+        SweepAbandonedTemps(folder);
     }
+
+    /// <summary>
+    /// Removes temporary files an earlier run left in this folder.
+    /// </summary>
+    /// <remarks>
+    /// The temp goes beside the target deliberately - the remarks above say
+    /// why - and if the process dies between the flush and the swap it stays
+    /// there. Nothing swept for them (IA-187), so every crash, kill or power
+    /// loss during a save, an AutoSave every two minutes or a recovery write
+    /// every fifteen seconds left a <c>MyLetter.docx.a1b2c3....tmp</c> beside
+    /// the user's documents - junk they cannot identify and will not dare
+    /// delete. <c>Recovery.TidyEmptyAbandonedFolders</c> exists because this
+    /// was thought through for <c>data/recovery</c>; the same reasoning was
+    /// never applied here.
+    /// <para>
+    /// Run after a successful save rather than at startup, because the startup
+    /// path may not touch the filesystem (Section 2.1), and a save is already
+    /// doing I/O in this very folder. Only names this program's own pattern
+    /// produces are considered, and only those at least a day old, so a temp
+    /// belonging to another copy of the app saving right now is left alone.
+    /// </para>
+    /// </remarks>
+    private static void SweepAbandonedTemps(string folder)
+    {
+        try
+        {
+            var cutoff = DateTime.UtcNow - TimeSpan.FromDays(1);
+
+            foreach (var candidate in Directory.EnumerateFiles(folder, "*.tmp"))
+            {
+                if (!TempName.IsMatch(Path.GetFileName(candidate)))
+                {
+                    continue;
+                }
+
+                if (File.GetLastWriteTimeUtc(candidate) > cutoff)
+                {
+                    continue;
+                }
+
+                TryDelete(candidate);
+                Log.Info($"removed an abandoned save temp: {Path.GetFileName(candidate)}");
+            }
+        }
+        catch (Exception ex) when (ex is IOException
+                                      or UnauthorizedAccessException
+                                      or DirectoryNotFoundException)
+        {
+            // Housekeeping. A folder that cannot be listed is not a failed
+            // save, and the save has already happened by now.
+        }
+    }
+
+    /// <summary>
+    /// The shape <see cref="AtomicWrite"/> gives its temporary files: the
+    /// target's own name, a dot, a GUID in 32 hex digits, and <c>.tmp</c>.
+    /// </summary>
+    private static readonly System.Text.RegularExpressions.Regex TempName =
+        new(
+            @"\.[0-9a-f]{32}\.tmp$",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant
+            | System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+            TimeSpan.FromSeconds(1));
 
     private static void Swap(string temp, string path, bool keepBak)
     {
+        // There is a window between this test and the move in which another
+        // process could create the file, and the move then throws rather than
+        // overwriting it (IA-115). That is deliberate and is the conservative
+        // answer: overwrite: true here would silently destroy a file that
+        // appeared under us, and the caller turns the throw into "could not be
+        // saved", which is the truth. Recorded because it reads like an
+        // oversight and is not.
         if (!File.Exists(path))
         {
             File.Move(temp, path);
@@ -116,6 +188,22 @@ internal static class FileOps
         }
 
         var bak = path + ".bak";
+
+        // Captured before the attempt, because the verification below runs in a
+        // branch where the temporary file is already gone.
+        long expectedLength;
+        DateTime expectedWriteUtc;
+
+        try
+        {
+            var info = new FileInfo(temp);
+            expectedLength = info.Length;
+            expectedWriteUtc = info.LastWriteTimeUtc;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Explain(path, ex);
+        }
 
         try
         {
@@ -126,9 +214,52 @@ internal static class FileOps
         }
         catch (PlatformNotSupportedException)
         {
+            // The Unix implementation's way of saying it. Kept for that, but it
+            // is not what Windows raises - see the filter below.
+            Fallback();
+        }
+        catch (IOException ex) when (File.Exists(temp) && CannotReplaceHere(ex))
+        {
             // Replace needs a filesystem that supports it. A network share or
             // a FAT-formatted USB stick may not, and a portable app lives on
             // USB sticks, so the fallback matters.
+            //
+            // It mattered and it could not run: this used to sit behind
+            // PlatformNotSupportedException alone, and on Windows File.Replace
+            // maps every failure through Win32Marshal to IOException or
+            // UnauthorizedAccessException. Probed against six scenarios on a
+            // real exFAT volume and it never appeared once.
+            //
+            // Narrow on purpose. Only the codes that mean "this filesystem
+            // cannot do that" fall through here, because the fallback is a
+            // delete-then-move and is NOT atomic the way Replace is - using it
+            // for a merely locked destination would risk the user's file to
+            // work around something that is not wrong with the filesystem.
+            Log.Warn(
+                $"File.Replace is not supported for {Path.GetFileName(path)} "
+                + $"(0x{ex.HResult:X8}); falling back to copy and move");
+
+            Fallback();
+        }
+        catch (IOException ex) when (!File.Exists(temp))
+        {
+            // Replace failed and the temporary file is gone. That does NOT
+            // prove the content landed: antivirus quarantine, a sync client, a
+            // disk cleaner, or ReplaceFile failing after it had already
+            // consumed the temp all arrive here too. This used to return
+            // normally on that assumption, and a normal return is how the
+            // caller decides the document is saved - it then clears the dirty
+            // flag, stops the exit prompt asking, and DELETES the recovery
+            // copy. Getting it wrong lost the edit silently while the status
+            // bar said "Saved", so verify rather than infer.
+            if (!Landed(path, expectedLength, expectedWriteUtc))
+            {
+                throw Explain(path, ex);
+            }
+        }
+
+        void Fallback()
+        {
             if (keepBak)
             {
                 TryCopy(path, bak);
@@ -136,10 +267,51 @@ internal static class FileOps
 
             File.Move(temp, path, overwrite: true);
         }
-        catch (IOException) when (!File.Exists(temp))
+    }
+
+    /// <summary>
+    /// Whether this failure means the filesystem cannot do a replace at all,
+    /// rather than that something is temporarily in the way.
+    /// </summary>
+    /// <remarks>
+    /// FAT32 and some SMB and WebDAV redirectors do not implement ReplaceFile
+    /// and answer with ERROR_NOT_SUPPORTED or ERROR_INVALID_FUNCTION. A locked
+    /// or read-only destination answers with something else and must NOT reach
+    /// the fallback, because that path is not atomic.
+    /// <para>
+    /// Honest gap: no FAT32 volume could be mounted to confirm the fallback
+    /// then succeeds. exFAT was tested and supports ReplaceFile fine, so it
+    /// never takes this route.
+    /// </para>
+    /// </remarks>
+    private static bool CannotReplaceHere(IOException ex) =>
+        ex.HResult is unchecked((int)0x80070032)        // ERROR_NOT_SUPPORTED
+            or unchecked((int)0x80070001);             // ERROR_INVALID_FUNCTION
+
+    /// <summary>
+    /// Whether the destination really holds what was just written.
+    /// </summary>
+    /// <remarks>
+    /// Length alone is not enough - a replacement can be the same size as what
+    /// it replaces - so the write time has to agree as well. A destination that
+    /// was never touched keeps its old, earlier timestamp. Any failure to read
+    /// the destination counts as "did not land": on this path the caller is
+    /// about to throw the user's only other copy away, so an unanswerable
+    /// question has to be answered no.
+    /// </remarks>
+    private static bool Landed(string path, long expectedLength, DateTime expectedWriteUtc)
+    {
+        try
         {
-            // Replace reported a failure but the temporary file is gone, which
-            // means it got far enough. Nothing to undo.
+            var now = new FileInfo(path);
+
+            return now.Exists
+                && now.Length == expectedLength
+                && now.LastWriteTimeUtc >= expectedWriteUtc;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
@@ -193,8 +365,15 @@ internal static class FileOps
                 + "If it is on a network drive or a USB stick, check it is still connected.",
                 ex),
 
+            // "may be" and the explanation, because it might not be the
+            // user's path at all (IA-115). The temporary file this save writes
+            // first adds 37 characters to the target's name, so a path that is
+            // perfectly legal can fail here - and the message used to tell the
+            // user to shorten a name that was never too long.
             PathTooLongException => new SaveException(
-                $"The path to {name} is too long for Windows. Try a shorter name or folder.",
+                $"The path to {name} is too long for Windows. Saving writes a temporary file "
+                + "beside it first, whose name is longer again, so a path close to the limit "
+                + "can fail here. Try a shorter name or a folder closer to the top.",
                 ex),
 
             IOException => new SaveException($"{name} could not be saved: {ex.Message}", ex),

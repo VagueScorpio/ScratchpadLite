@@ -90,7 +90,10 @@ internal static class OdtXml
             digits--;
         }
 
-        var unit = text[digits..].ToLowerInvariant();
+        // Trimmed, so "1.5 cm" works. Only the ends of the whole string were
+        // trimmed before, which left the unit as " cm" and the measurement was
+        // dropped (IA-182).
+        var unit = text[digits..].Trim().ToLowerInvariant();
 
         if (!double.TryParse(
                 text.AsSpan(0, digits),
@@ -113,12 +116,88 @@ internal static class OdtXml
         };
     }
 
+    /// <summary>
+    /// An ODT length that may be relative - <c>115%</c>, <c>1.2em</c> - read
+    /// into points against <paramref name="reference"/>.
+    /// </summary>
+    /// <remarks>
+    /// Both units are legal in ODF and both were dropped silently, and
+    /// <c>fo:font-size="115%"</c> is what LibreOffice writes for its own
+    /// heading styles - so the size fell back to whatever was inherited, with
+    /// nothing said (IA-182). They are resolved only where a reference value
+    /// is genuinely known, which for a font size is the size inherited from
+    /// the parent style. A relative margin or column width has no such
+    /// reference here and is still dropped.
+    /// <para>
+    /// <c>ex</c> is treated as half an em, which is the usual approximation
+    /// when the font's x-height is not to hand.
+    /// </para>
+    /// </remarks>
+    internal static double? ToPointsRelative(string? length, double reference)
+    {
+        if (string.IsNullOrWhiteSpace(length) || reference <= 0)
+        {
+            return ToPoints(length);
+        }
+
+        var text = length.Trim();
+
+        if (text.EndsWith('%')
+            && double.TryParse(
+                text.AsSpan(0, text.Length - 1),
+                System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var percent))
+        {
+            return percent > 0 ? reference * percent / 100 : null;
+        }
+
+        foreach (var (unit, factor) in new[] { ("em", 1.0), ("ex", 0.5) })
+        {
+            if (!text.EndsWith(unit, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (double.TryParse(
+                    text.AsSpan(0, text.Length - unit.Length).Trim(),
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var multiple))
+            {
+                return multiple > 0 ? reference * multiple * factor : null;
+            }
+        }
+
+        return ToPoints(length);
+    }
+
     /// <summary>A colour as ODT writes it, or null.</summary>
+    /// <remarks>
+    /// ODF requires <c>#rrggbb</c>. The test used to be <c>Length: 7</c>,
+    /// using the length as a proxy for the shape - and "magenta" is seven
+    /// characters, as is "#12345Z", so both were written into the file as
+    /// colours (IA-101). Reachable from a hand-edited <c>data/styles.json</c>,
+    /// which FormatCommands already treats as a place typos live.
+    /// </remarks>
     internal static string? Color(string? color)
     {
         var normalized = Model.IrNormalizer.NormalizeColor(color);
 
-        return normalized is { Length: 7 } ? normalized.ToLowerInvariant() : null;
+        if (normalized is not { Length: 7 } || normalized[0] != '#')
+        {
+            return null;
+        }
+
+        for (var i = 1; i < 7; i++)
+        {
+            if (!char.IsAsciiHexDigit(normalized[i]))
+            {
+                return null;
+            }
+        }
+
+        return normalized.ToLowerInvariant();
     }
 
     /// <summary>An ODT colour as an IR colour, or null for "transparent".</summary>

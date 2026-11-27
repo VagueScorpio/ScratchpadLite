@@ -92,6 +92,26 @@ public static class SfntTables
             throw new FontFormatException("a font needs at least one glyph");
         }
 
+        // Both of these reach the file through unchecked narrowing casts - the
+        // glyph count into maxp, hhea and the full table set, unitsPerEm into
+        // head - and a wrapped value does not fail: it produces a structurally
+        // valid font describing the wrong thing, which is the worst of the
+        // available outcomes. Checked once here, because Build is the only way
+        // in and every write site below trusts what it is given.
+        if (glyphCount > ushort.MaxValue)
+        {
+            throw new FontFormatException(
+                $"a font with {glyphCount} glyphs, over the {ushort.MaxValue} an sfnt can express");
+        }
+
+        // The range the OpenType specification gives for head.unitsPerEm. 0
+        // would make every scaled metric a division by zero; above 16384 wraps.
+        if (metrics.UnitsPerEm is < 16 or > 16384)
+        {
+            throw new FontFormatException(
+                $"a font with {metrics.UnitsPerEm} units per em, outside the 16 to 16384 an sfnt allows");
+        }
+
         var ascender = metrics.Ascender != 0 ? metrics.Ascender : Math.Max(metrics.BBox[3], 0);
         var descender = metrics.Descender != 0 ? metrics.Descender : Math.Min(metrics.BBox[1], 0);
 
@@ -235,7 +255,15 @@ public static class SfntTables
 
         BinaryPrimitives.WriteUInt16BigEndian(span, 4);
         BinaryPrimitives.WriteInt16BigEndian(span[2..], AverageWidth(metrics));
-        BinaryPrimitives.WriteUInt16BigEndian(span[4..], (ushort)metrics.WeightClass);
+        // Clamped rather than cast. usWeightClass is 1 to 1000 in OS/2, and a
+        // weight outside that wrapped to something arbitrary - a bold face
+        // described as light. Clamped and not refused, because unlike the
+        // glyph count this is cosmetic: a font with a strange weight number is
+        // still a usable font, so the nearest legal weight is a better answer
+        // than turning the font away.
+        BinaryPrimitives.WriteUInt16BigEndian(
+            span[4..],
+            (ushort)Math.Clamp(metrics.WeightClass, 1, 1000));
         BinaryPrimitives.WriteUInt16BigEndian(span[6..], 5);                // widthClass: medium
         BinaryPrimitives.WriteUInt16BigEndian(span[8..], metrics.FsType);
 
@@ -499,11 +527,33 @@ public static class SfntTables
             i++;
         }
 
-        // The required final segment, which maps 0xFFFF to nothing.
-        segments.Add((0xFFFF, 0xFFFF, 1));
+        // The required final segment, which maps 0xFFFF to nothing - added only
+        // if the map did not already reach 0xFFFF.
+        //
+        // It used to be appended unconditionally, so a font mapping U+FFFF
+        // produced two segments ending at 0xFFFF (IA-166). Format 4 needs
+        // endCode strictly increasing for its searchRange/entrySelector binary
+        // search to work: a consumer may find either segment, and rangeShift
+        // stops describing the array. U+FFFF is a noncharacter, so this takes
+        // an odd or hostile source font rather than a normal one.
+        if (segments.Count == 0 || segments[^1].End < 0xFFFF)
+        {
+            segments.Add((0xFFFF, 0xFFFF, 1));
+        }
 
         var segCount = segments.Count;
         var length = 16 + (segCount * 8);
+
+        // The subtable's own length field is a ushort, and it was written with
+        // a plain cast: a cmap with more than about 8,190 segments recorded a
+        // wrapped length and described itself wrongly (IA-166, same shape as
+        // IA-164's casts).
+        if (length > ushort.MaxValue)
+        {
+            throw new FontFormatException(
+                $"this font needs {segCount} cmap segments, which is more than a format 4 "
+                + "subtable can describe");
+        }
         var table = new byte[length];
         var span = table.AsSpan();
 

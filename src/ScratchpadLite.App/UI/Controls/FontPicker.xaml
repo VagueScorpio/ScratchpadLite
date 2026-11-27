@@ -57,7 +57,6 @@
                         <TextBlock Grid.Column="0"
                                    Text="{Binding Name}"
                                    FontFamily="{Binding PreviewFamily}"
-                                   FontStyle="{Binding NameStyle}"
                                    FontSize="14"
                                    TextTrimming="CharacterEllipsis" />
 

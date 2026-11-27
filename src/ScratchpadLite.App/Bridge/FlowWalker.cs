@@ -7,6 +7,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.IO;
 using ScratchpadLite.App.Fonts;
+using ScratchpadLite.Core.Formats;
 using ScratchpadLite.Core.Model;
 using IrBlock = ScratchpadLite.Core.Model.Block;
 using IrInline = ScratchpadLite.Core.Model.Inline;
@@ -59,7 +60,7 @@ internal static class FlowWalker
         ArgumentNullException.ThrowIfNull(styles);
 
         var fonts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var blocks = WalkBlocks(document.Blocks, styles, fonts);
+        var blocks = WalkBlocks(document.Blocks, styles, fonts, depth: 1);
 
         return new SpDocument(
             blocks,
@@ -83,11 +84,45 @@ internal static class FlowWalker
         return walked with { Meta = meta, Page = page };
     }
 
+    /// <summary>
+    /// Refuses a tree that nests past <see cref="Limits.MaxBlockDepth"/>,
+    /// rather than running out of stack on the way down it.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Limits.CheckDepth"/> guards every document that becomes IR
+    /// by being read from a file, and the comment where it is called says the
+    /// bridge inherits that guarantee. It does, in one direction. This walker
+    /// runs the other way, over a <see cref="FlowDocument"/> that no reader
+    /// built: WPF's own RTF converter hands one straight to
+    /// <c>RtfFormat.Load</c>, and the editor can be made to hold one by a
+    /// paste. Neither has passed a depth check, and every recursion here was
+    /// uncapped (IA-192). The report that found it could not test this because
+    /// it needed a FlowDocument built without the builder; the test does that
+    /// now.
+    /// <para>
+    /// The limit is shared with the readers deliberately. A document the
+    /// readers would refuse must not be constructible here either, or saving
+    /// would be the thing that dies.
+    /// </para>
+    /// </remarks>
+    private static void CheckNesting(int depth)
+    {
+        if (depth > Limits.MaxBlockDepth)
+        {
+            throw new DocumentTooDeepException(
+                $"This document nests its content more than {Limits.MaxBlockDepth} deep, "
+                + "which is past what can be saved safely.");
+        }
+    }
+
     internal static IReadOnlyList<IrBlock> WalkBlocks(
         IEnumerable<WpfBlock> blocks,
         StyleSheet styles,
-        HashSet<string> fonts)
+        HashSet<string> fonts,
+        int depth = 1)
     {
+        CheckNesting(depth);
+
         var result = new List<IrBlock>();
 
         foreach (var block in blocks)
@@ -95,15 +130,15 @@ internal static class FlowWalker
             switch (block)
             {
                 case WpfParagraph paragraph:
-                    result.Add(WalkParagraph(paragraph, styles, fonts, list: null));
+                    result.Add(WalkParagraph(paragraph, styles, fonts, list: null, depth));
                     break;
 
                 case List list:
-                    WalkList(list, styles, fonts, level: 0, result);
+                    WalkList(list, styles, fonts, level: 0, result, depth);
                     break;
 
                 case WpfTable table:
-                    result.Add(WalkTable(table, styles, fonts));
+                    result.Add(WalkTable(table, styles, fonts, depth));
                     break;
 
                 case BlockUIContainer container
@@ -114,13 +149,22 @@ internal static class FlowWalker
                 case Section section:
                     // WPF produces these when rich text is pasted. They carry
                     // no meaning the IR has, so their contents are lifted out.
-                    result.AddRange(WalkBlocks(section.Blocks, styles, fonts));
+                    result.AddRange(WalkBlocks(section.Blocks, styles, fonts, depth + 1));
                     break;
 
                 case BlockUIContainer other:
                     // Something embedded that the IR cannot describe. Dropping
                     // it is better than inventing a representation for it.
                     Log.Debug($"a {other.Child?.GetType().Name ?? "null"} block was skipped by the walker");
+                    break;
+
+                default:
+                    // Any other Block type. There was no default here, so one
+                    // would have been dropped in the same silence as the
+                    // inline case (IA-188).
+                    Log.Debug(
+                        $"saving: the {block.GetType().Name} block is not something the document "
+                        + "format can carry, so it was left out");
                     break;
             }
         }
@@ -137,8 +181,11 @@ internal static class FlowWalker
         StyleSheet styles,
         HashSet<string> fonts,
         int level,
-        List<IrBlock> result)
+        List<IrBlock> result,
+        int depth)
     {
+        CheckNesting(depth);
+
         var info = new ListInfo(
             KindOf(list.MarkerStyle),
             level,
@@ -157,17 +204,17 @@ internal static class FlowWalker
                         // Only the item's first paragraph carries the marker;
                         // a second paragraph inside one item is a continuation.
                         result.Add(WalkParagraph(
-                            paragraph, styles, fonts, first ? info : info with { Start = 1 }));
+                            paragraph, styles, fonts, first ? info : info with { Start = 1 }, depth));
 
                         first = false;
                         break;
 
                     case List nested:
-                        WalkList(nested, styles, fonts, level + 1, result);
+                        WalkList(nested, styles, fonts, level + 1, result, depth + 1);
                         break;
 
                     default:
-                        result.AddRange(WalkBlocks([block], styles, fonts));
+                        result.AddRange(WalkBlocks([block], styles, fonts, depth + 1));
                         break;
                 }
             }
@@ -195,7 +242,8 @@ internal static class FlowWalker
         WpfParagraph paragraph,
         StyleSheet styles,
         HashSet<string> fonts,
-        ListInfo? list)
+        ListInfo? list,
+        int depth = 1)
     {
         var styleName = SpProps.GetStyleName(paragraph);
         var style = styles[styleName];
@@ -228,7 +276,7 @@ internal static class FlowWalker
             LineSpacing = LineSpacingOf(paragraph, style),
             List = list,
             PageBreakBefore = paragraph.BreakPageBefore,
-            Inlines = WalkInlines(paragraph.Inlines, style, styles, fonts),
+            Inlines = WalkInlines(paragraph.Inlines, style, styles, fonts, depth: depth),
         };
     }
 
@@ -249,7 +297,7 @@ internal static class FlowWalker
         return Near(multiple, style.LineSpacing, 0.01) ? null : multiple;
     }
 
-    private static IrTable WalkTable(WpfTable table, StyleSheet styles, HashSet<string> fonts)
+    private static IrTable WalkTable(WpfTable table, StyleSheet styles, HashSet<string> fonts, int depth)
     {
         var rows = new List<IReadOnlyList<Cell>>();
 
@@ -262,7 +310,7 @@ internal static class FlowWalker
                 foreach (var cell in row.Cells)
                 {
                     cells.Add(new Cell(
-                        WalkBlocks(cell.Blocks, styles, fonts),
+                        WalkBlocks(cell.Blocks, styles, fonts, depth + 1),
                         cell.ColumnSpan,
                         cell.RowSpan,
                         ColorOf(cell.Background)));
@@ -318,8 +366,11 @@ internal static class FlowWalker
         StyleSheet styles,
         HashSet<string> fonts,
         string? link = null,
-        Brush? inherited = null)
+        Brush? inherited = null,
+        int depth = 1)
     {
+        CheckNesting(depth);
+
         var result = new List<IrInline>();
 
         foreach (var inline in inlines)
@@ -346,7 +397,8 @@ internal static class FlowWalker
                         styles,
                         fonts,
                         target ?? link,
-                        hyperlink.Foreground));
+                        hyperlink.Foreground,
+                        depth + 1));
 
                     break;
                 }
@@ -370,7 +422,22 @@ internal static class FlowWalker
                     // the children is enough for those. The two that do not
                     // inherit, TextDecorations and Background, are collected
                     // by looking up the tree from each run instead.
-                    result.AddRange(WalkInlines(span.Inlines, style, styles, fonts, link, inherited));
+                    result.AddRange(
+                        WalkInlines(span.Inlines, style, styles, fonts, link, inherited, depth + 1));
+                    break;
+
+                default:
+                    // Everything else fell off the end of this switch and
+                    // vanished without a word - a Figure or a Floater (both
+                    // AnchoredBlock, and both Inline), or an
+                    // InlineUIContainer whose child is not an Image, which is
+                    // what WPF's RTF reader and a downgraded paste produce.
+                    // WalkBlocks at least logged its one skipped case; this
+                    // path logged nothing, so a dropped floater would not have
+                    // shown up even in a debug log (IA-188).
+                    Log.Debug(
+                        $"saving: {inline.GetType().Name} is not something the document format "
+                        + "can carry, so it was left out");
                     break;
             }
         }
@@ -386,11 +453,24 @@ internal static class FlowWalker
     {
         if (image.Tag is SpProps.ImagePayload payload)
         {
+            var width = double.IsNaN(image.Width) ? image.ActualWidth : image.Width;
+            var height = double.IsNaN(image.Height) ? image.ActualHeight : image.Height;
+
+            // The same fallback the re-encode branch below has always had
+            // (IA-115). Without it a payload image whose element reports zero
+            // - never laid out, or arriving from IR that already said zero -
+            // round-tripped as 0 by 0, which is a picture nobody can see.
+            if ((width <= 0 || height <= 0) && image.Source is BitmapSource source)
+            {
+                width = source.Width;
+                height = source.Height;
+            }
+
             return new ImageRun(
                 payload.Data,
                 payload.Mime,
-                Units.DipsToPoints(double.IsNaN(image.Width) ? image.ActualWidth : image.Width),
-                Units.DipsToPoints(double.IsNaN(image.Height) ? image.ActualHeight : image.Height),
+                Units.DipsToPoints(width),
+                Units.DipsToPoints(height),
                 payload.Alt);
         }
 
@@ -483,8 +563,13 @@ internal static class FlowWalker
         {
             Family = Same(family, styles.FamilyFor(style)) ? null : family,
             SizePt = Near(sizePt, style.SizePt) ? null : sizePt,
-            Bold = run.FontWeight.ToOpenTypeWeight() >= FontWeights.Bold.ToOpenTypeWeight(),
-            Italic = run.FontStyle != FontStyles.Normal,
+            // Against the paragraph style, the way Family and SizePt above
+            // are - not against a constant (IA-189). The style's own weight
+            // is not this run's direct formatting.
+            Bold = CharStyle.Differs(
+                run.FontWeight.ToOpenTypeWeight() >= FontWeights.Bold.ToOpenTypeWeight(),
+                style.Bold),
+            Italic = CharStyle.Differs(run.FontStyle != FontStyles.Normal, style.Italic),
             Underline = UnderlineOf(run),
             Strike = HasStrikethrough(run),
             Vertical = vertical,
@@ -653,6 +738,14 @@ internal static class FlowWalker
         {
             return null;        // transparent is "no colour"
         }
+
+        // Any other alpha is flattened to opaque, because the IR carries
+        // #RRGGBB and the document formats this program writes have no
+        // per-run alpha either: DOCX w:highlight and w:color and ODT
+        // fo:background-color are all opaque. So a half-transparent
+        // highlight pasted in from another program saves as a solid one
+        // (IA-115). Recorded rather than fixed: the alternative is to drop
+        // the colour, which loses more.
 
         return string.Create(
             CultureInfo.InvariantCulture,

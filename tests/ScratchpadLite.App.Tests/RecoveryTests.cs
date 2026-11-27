@@ -442,9 +442,23 @@ public class RecoveryTests : IDisposable
         Assert.False(Directory.Exists(recovery.SessionDir));
     }
 
+    /// <remarks>
+    /// Reads the folder afterwards (IA-195). "Does nothing" is a claim about
+    /// state, and a <c>Discard</c> that deleted the parent instead of the
+    /// missing child would have passed the bare call this used to be.
+    /// </remarks>
     [Fact]
-    public void DiscardOnAFolderThatIsNotThereDoesNothing() =>
-        Recovery.Discard(Path.Combine(_root.FullName, "never-existed"));
+    public void DiscardOnAFolderThatIsNotThereDoesNothing()
+    {
+        var missing = Path.Combine(_root.FullName, "never-existed");
+        var siblings = Directory.GetFileSystemEntries(_root.FullName);
+
+        Recovery.Discard(missing);
+
+        Assert.False(Directory.Exists(missing));
+        Assert.True(Directory.Exists(_root.FullName), "the parent folder was removed");
+        Assert.Equal(siblings, Directory.GetFileSystemEntries(_root.FullName));
+    }
 
     [Fact]
     public void AMissingRootIsNoLeftovers() =>
@@ -488,15 +502,56 @@ public class RecoveryTests : IDisposable
         // has made things worse rather than better.
         Assert.False(recovery.Claim());
 
+        var before = Directory.GetFileSystemEntries(
+            _root.FullName, "*", SearchOption.AllDirectories);
+
         recovery.WriteNow(Doc(null), Document("x"));
+
+        // And it wrote nothing anywhere (IA-195). The call used to be the last
+        // line of the test, so a WriteNow that quietly put the document
+        // somewhere else - the root, say - would have passed.
+        Assert.Equal(
+            before,
+            Directory.GetFileSystemEntries(_root.FullName, "*", SearchOption.AllDirectories));
     }
 
-    [Fact]
-    public void TheIntervalIsClampedRatherThanTakenLiterally()
-    {
-        // A zero-second timer would walk every open document as fast as the
-        // dispatcher allows.
-        Assert.True(Recovery.MinIntervalSeconds > 0);
-        Assert.True(Recovery.MaxIntervalSeconds >= 30 * 60);
-    }
+    /// <summary>
+    /// The clamp Start applies, not the constants it uses.
+    /// </summary>
+    /// <remarks>
+    /// This used to assert that MinIntervalSeconds was above zero and that
+    /// MaxIntervalSeconds was at least half an hour - arithmetic about two
+    /// consts, under a name that claims a behaviour, calling no clamping at
+    /// all (IA-200). A zero-second interval from a hand-edited settings.json
+    /// bypasses the Preferences dialog, which is where the clamp WAS tested,
+    /// so this path had nothing on it.
+    /// </remarks>
+    [StaFact]
+    public void TheIntervalIsClampedRatherThanTakenLiterally() =>
+        AppHost.Run(() =>
+        {
+            var recovery = new Recovery(_root.FullName, "clamp");
+
+            try
+            {
+                // A zero-second timer would walk every open document as fast
+                // as the dispatcher allows.
+                recovery.Start(0);
+                Assert.Equal(
+                    TimeSpan.FromSeconds(Recovery.MinIntervalSeconds), recovery.Interval);
+
+                recovery.Start(int.MaxValue);
+                Assert.Equal(
+                    TimeSpan.FromSeconds(Recovery.MaxIntervalSeconds), recovery.Interval);
+
+                recovery.Start(120);
+                Assert.Equal(TimeSpan.FromSeconds(120), recovery.Interval);
+            }
+            finally
+            {
+                recovery.Stop();
+            }
+
+            Assert.Null(recovery.Interval);
+        });
 }

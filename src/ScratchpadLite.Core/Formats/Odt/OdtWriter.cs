@@ -126,8 +126,24 @@ internal static class OdtWriter
         private readonly Dictionary<string, string> _columnNames = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _listNames = new(StringComparer.Ordinal);
         private readonly List<XElement> _elements = [];
+        private int _tables;
 
         internal IReadOnlyList<XElement> Elements => _elements;
+
+        /// <summary>
+        /// The next <c>table:name</c>: Table1, Table2, and so on.
+        /// </summary>
+        /// <remarks>
+        /// Every table used to be named "Table1". <c>table:name</c> is a
+        /// document-wide identifier in ODF, so a multi-table document had them
+        /// all sharing one - LibreOffice uses the name for navigation,
+        /// references and formulas and treats duplicates as a defect, renaming
+        /// silently or prompting to repair (IA-177). Numbered here, beside the
+        /// automatic style names that were already uniqued this way, so the
+        /// counter cannot be forgotten by a caller.
+        /// </remarks>
+        internal string NextTableName() =>
+            $"Table{(++_tables).ToString(System.Globalization.CultureInfo.InvariantCulture)}";
 
         /// <summary>
         /// The name already given to this key, or a fresh one with the element
@@ -308,14 +324,18 @@ internal static class OdtWriter
             properties.Add(new XAttribute(OdtXml.Fo + "font-size", OdtXml.Points(size)));
         }
 
-        if (style.Bold)
+        // Three values, three outcomes (IA-189): null inherits the paragraph
+        // style and writes nothing, and false has to be written out as
+        // "normal" rather than omitted, or a run the user un-bolded inside a
+        // heading would come back bold.
+        if (style.Bold is { } bold)
         {
-            properties.Add(new XAttribute(OdtXml.Fo + "font-weight", "bold"));
+            properties.Add(new XAttribute(OdtXml.Fo + "font-weight", bold ? "bold" : "normal"));
         }
 
-        if (style.Italic)
+        if (style.Italic is { } italic)
         {
-            properties.Add(new XAttribute(OdtXml.Fo + "font-style", "italic"));
+            properties.Add(new XAttribute(OdtXml.Fo + "font-style", italic ? "italic" : "normal"));
         }
 
         if (style.Underline != UnderlineKind.None)
@@ -505,6 +525,11 @@ internal static class OdtWriter
         StyleSheet styles,
         CancellationToken ct)
     {
+        // The token is used rather than discarded with `_ = ct;` at the end of
+        // the method, which is what it was (IA-105). A document of list items
+        // is a plausible shape for a long save to be cancelled in.
+        ct.ThrowIfCancellationRequested();
+
         var info = paragraph.List!;
         var level = Math.Clamp(info.Level, 0, 8);
 
@@ -557,8 +582,6 @@ internal static class OdtWriter
         }
 
         openLists[level].List.Add(item);
-
-        _ = ct;
     }
 
     private static bool SameMarker(ListInfo a, ListInfo b) =>
@@ -731,7 +754,7 @@ internal static class OdtWriter
     {
         var element = new XElement(
             OdtXml.Table + "table",
-            new XAttribute(OdtXml.Table + "name", "Table1"));
+            new XAttribute(OdtXml.Table + "name", automatic.NextTableName()));
 
         var columns = table.Rows.Count == 0 ? 0 : table.Rows.Max(r => r.Sum(c => Math.Max(1, c.ColSpan)));
 
@@ -855,7 +878,11 @@ internal static class OdtWriter
             new XAttribute(OdtXml.Office + "version", "1.3"),
             OdtStyleMap.FontFaceDeclarations(fonts),
             OdtStyleMap.NamedStyles(styles),
-            OdtStyleMap.PageLayout(page)));
+            OdtStyleMap.PageLayout(page),
+
+            // Must follow the automatic styles, and must be there at all: the
+            // page layout above does nothing on its own.
+            OdtStyleMap.MasterStyles()));
 
     private static XDocument BuildMeta(SpDocument doc)
     {

@@ -16,7 +16,7 @@ namespace ScratchpadLite.Core.Formats.Markdown;
 /// in - and nothing else in it is touched, in case the user put something
 /// there.
 /// </remarks>
-public sealed class MarkdownFormat : IFormatHandler
+public sealed class MarkdownFormat : IFormatHandler, IStyledFormat
 {
     public StyleSheet Styles { get; set; } = StyleSheet.Default;
 
@@ -68,27 +68,56 @@ public sealed class MarkdownFormat : IFormatHandler
     /// Not written through FileOps: these are not the document, and a failure
     /// to write one must not fail the save of the text itself. The Markdown
     /// file is what the user asked to save; a missing picture is a warning.
+    /// <para>
+    /// <strong>Known ordering limitation.</strong> This runs while the Markdown
+    /// text is still only in <c>&lt;name&gt;.md.&lt;guid&gt;.tmp</c>, so the
+    /// pictures change before <c>FileOps.Swap</c> has decided whether the save
+    /// happened at all. If the swap then fails - file locked, disk full,
+    /// permissions - the user keeps their old .md beside the new pictures
+    /// (IA-185). Putting this after the commit needs a post-commit step on
+    /// <c>IFormatHandler</c>, and the handlers are singletons handed out by
+    /// FormatRegistry, so carrying the sidecars between the two calls would
+    /// mean mutable state shared across threads - which is IA-114, an open
+    /// finding of its own. Left as a documented limitation rather than traded
+    /// for a race.
+    /// </para>
     /// </remarks>
     private static void WriteSidecarImages(
         IReadOnlyList<MarkdownWriter.Sidecar> images,
         string targetPath)
     {
-        if (images.Count == 0)
+        var folder = Path.GetDirectoryName(Path.GetFullPath(targetPath)) ?? "";
+        var imageFolder = Path.Combine(folder, MarkdownWriter.ImageFolderFor(targetPath));
+
+        // No early return on an empty list. It used to return at once, so
+        // deleting the last picture from a document left every old sidecar
+        // sitting in the folder, still referenced by nothing (IA-185). The
+        // folder is only created when there is something to put in it.
+        if (images.Count == 0 && !Directory.Exists(imageFolder))
         {
             return;
         }
 
-        var folder = Path.GetDirectoryName(Path.GetFullPath(targetPath)) ?? "";
-        var imageFolder = Path.Combine(folder, MarkdownWriter.ImageFolderFor(targetPath));
-
         try
         {
-            Directory.CreateDirectory(imageFolder);
-
-            // Only the files this app's own naming produces are cleared, so a
-            // README or a picture the user put in the folder survives a save.
-            foreach (var old in Directory.EnumerateFiles(imageFolder, "image*.*"))
+            if (images.Count > 0)
             {
+                Directory.CreateDirectory(imageFolder);
+            }
+
+            var keep = images
+                .Select(i => Path.GetFileName(i.RelativePath))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var old in Directory.EnumerateFiles(imageFolder))
+            {
+                var name = Path.GetFileName(old);
+
+                if (!OwnSidecarName(name) || keep.Contains(name))
+                {
+                    continue;
+                }
+
                 try
                 {
                     File.Delete(old);
@@ -108,9 +137,28 @@ public sealed class MarkdownFormat : IFormatHandler
 
             Log.Info($"wrote {images.Count} sidecar images to {imageFolder}");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
         {
             Log.Warn($"the sidecar images could not be written: {ex.Message}");
         }
     }
+
+    /// <summary>
+    /// Whether this is a file name this app's own sidecar naming produces -
+    /// <c>image1.png</c> and the like, and nothing else.
+    /// </summary>
+    /// <remarks>
+    /// The cleanup used to enumerate <c>"image*.*"</c>, which deletes
+    /// <c>image-of-the-dog.png</c> and <c>images-list.txt</c> as readily as
+    /// this app's own files - flatly against the comment beside it, which
+    /// promised that a README or a picture the user put there survives a save
+    /// (IA-185). The app's own names come from MarkdownWriter: "image", a
+    /// number, and an extension.
+    /// </remarks>
+    private static bool OwnSidecarName(string name) =>
+        System.Text.RegularExpressions.Regex.IsMatch(
+            name,
+            @"^image\d+\.[A-Za-z0-9]+$",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+            TimeSpan.FromSeconds(1));
 }

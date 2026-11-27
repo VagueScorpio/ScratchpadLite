@@ -91,7 +91,27 @@ internal static class ListCommands
     /// and the same list reopened are the same document.
     /// </para>
     /// </remarks>
-    /// <returns>False when there was no list to indent, so the key can do its usual job.</returns>
+    /// <returns>
+    /// False when there was no list to indent, so the key can do its usual job.
+    /// True when the selection was in a list - <em>whether or not anything
+    /// moved</em>.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// That last part is deliberate, and it was raised as a defect (IA-089):
+    /// Tab on the first bullet of a list indents nothing and inserts no tab
+    /// character either, so the key looks dead. Word does exactly the same
+    /// thing, and falling through would put a tab inside a list item, which
+    /// Word does not do - so the key staying swallowed is the better of the two
+    /// behaviours and is kept.
+    /// </para>
+    /// <para>
+    /// The one case that really is unexplained is <see cref="MaxLevel"/>: at
+    /// nesting level eight nothing happens and nothing says why. Telling the
+    /// user needs a status line from here, and this class is static with no
+    /// route to one, so it is left open rather than half-done.
+    /// </para>
+    /// </remarks>
     internal static bool Indent(RichTextBox editor)
     {
         ArgumentNullException.ThrowIfNull(editor);
@@ -395,8 +415,28 @@ internal static class ListCommands
         {
             if (LevelOf(list) > 0)
             {
-                EditingCommands.DecreaseIndentation.Execute(null, editor);
-                FixMarkers(editor);
+                // OutdentOne, which is this file's own working outdent, rather
+                // than EditingCommands.DecreaseIndentation - which the remarks
+                // at the top of this file describe as reporting that it can
+                // execute and then doing nothing to a list, widening the
+                // paragraph's margin instead so that it looks like an indent
+                // until the file is saved and the list turns out to be flat.
+                // Indent and Outdent were written by hand for exactly that
+                // reason, and then this reached for the rejected command
+                // (IA-148). The key is reported handled either way, so Enter
+                // did not start a new paragraph and nothing appeared to happen.
+                var caret = Caret.Of(editor);
+
+                if (ItemAt(editor.Selection.Start) is { } item && OutdentOne(item))
+                {
+                    FixMarkers(editor);
+                    caret.Restore(editor);
+                }
+                else
+                {
+                    EditingCommands.DecreaseIndentation.Execute(null, editor);
+                    FixMarkers(editor);
+                }
             }
             else
             {
@@ -492,8 +532,18 @@ internal static class ListCommands
             var kind = IsBullet(list.MarkerStyle) ? ListKind.Bullet : ListKind.Number;
             var level = LevelOf(list);
 
-            list.MarkerStyle = Bridge.FlowBuilder.MarkerFor(
+            var wanted = Bridge.FlowBuilder.MarkerFor(
                 new ListInfo(kind, level, FormatOf(list.MarkerStyle)));
+
+            // Assigned only when it differs. Every assignment invalidates
+            // layout, and the overwhelming majority of the lists this walk
+            // reaches did not change - so in a document that is one long list,
+            // which is the 300-page case the remark above worries about, every
+            // Tab re-marked the lot (IA-149).
+            if (list.MarkerStyle != wanted)
+            {
+                list.MarkerStyle = wanted;
+            }
         }
     }
 
@@ -501,19 +551,54 @@ internal static class ListCommands
     /// Every list in and around the selection: the ones the caret is inside,
     /// and the ones nested within those.
     /// </summary>
+    /// <remarks>
+    /// Climbs only as far as the nearest list that holds the whole selection,
+    /// not to the top of the document. <c>Outermost</c> climbed to the
+    /// top-level list and <c>WithDescendants</c> then enumerated all of it, so
+    /// in a document that is one long list - the 300-page case the remark on
+    /// <see cref="FixMarkers"/> worries about - "the lists around the
+    /// selection" was the whole document, on every Tab (IA-149). The levels
+    /// that can have changed are the moved item's own list and what is nested
+    /// inside it; a list above keeps its depth and therefore its marker.
+    /// </remarks>
     private static IEnumerable<WpfList> ListsAround(RichTextBox editor)
     {
-        var outermost = Outermost(editor.Selection.Start) ?? Outermost(editor.Selection.End);
+        var scope = ListAt(editor.Selection.Start) ?? ListAt(editor.Selection.End);
 
-        if (outermost is null)
+        while (scope is not null
+               && (scope.ContentStart.CompareTo(editor.Selection.Start) > 0
+                   || scope.ContentEnd.CompareTo(editor.Selection.End) < 0))
+        {
+            scope = EnclosingList(scope);
+        }
+
+        // A selection that straddles two sibling lists has no list holding all
+        // of it, so the old behaviour is the fallback rather than the rule.
+        scope ??= Outermost(editor.Selection.Start) ?? Outermost(editor.Selection.End);
+
+        if (scope is null)
         {
             yield break;
         }
 
-        foreach (var list in WithDescendants(outermost))
+        foreach (var list in WithDescendants(scope))
         {
             yield return list;
         }
+    }
+
+    /// <summary>The list this list is nested inside, or null at the top.</summary>
+    private static WpfList? EnclosingList(WpfList list)
+    {
+        for (DependencyObject? node = Parent(list); node is not null; node = Parent(node))
+        {
+            if (node is WpfList outer)
+            {
+                return outer;
+            }
+        }
+
+        return null;
     }
 
     private static IEnumerable<WpfList> WithDescendants(WpfList list)

@@ -22,7 +22,15 @@ internal sealed class DocumentSession
 {
     private static int _untitledCount;
 
-    internal DocumentSession() => UntitledNumber = ++_untitledCount;
+    /// <remarks>
+    /// Interlocked (IA-115). Documents are only made on the UI thread today,
+    /// so the plain <c>++</c> was safe by circumstance rather than by
+    /// construction, and two tabs sharing a number is the kind of fault that
+    /// would be blamed on the tab strip. Never reset: "Untitled 47" after a
+    /// long session is the intended behaviour, since a number the user has
+    /// already seen should not come back on a different document.
+    /// </remarks>
+    internal DocumentSession() => UntitledNumber = Interlocked.Increment(ref _untitledCount);
 
     /// <summary>
     /// Identifies this document for the whole of its life, including across a
@@ -131,8 +139,14 @@ internal sealed class DocumentSession
     internal IReadOnlySet<string> FontsUsed { get; set; } = new HashSet<string>();
 
     /// <summary>
-    /// Formats the user has asked not to be warned about again, per session
+    /// Formats the user has asked not to be warned about again
     /// (Section 7.1).
     /// </summary>
+    /// <remarks>
+    /// Seeded from <c>Settings.SuppressSaveWarning</c> when the window is built
+    /// and written back to it at exit. It used to be session-only, which made
+    /// a checkbox labelled "Don't warn me again" last until the user closed
+    /// the program.
+    /// </remarks>
     internal static HashSet<string> SilencedWarnings { get; } = new(StringComparer.OrdinalIgnoreCase);
 }

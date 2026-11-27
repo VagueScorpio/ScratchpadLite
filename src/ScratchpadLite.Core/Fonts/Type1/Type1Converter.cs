@@ -1,3 +1,5 @@
+using ScratchpadLite.Core.Formats;
+
 namespace ScratchpadLite.Core.Fonts.Type1;
 
 /// <summary>
@@ -26,6 +28,13 @@ public static class Type1Converter
 
         /// <summary>How many glyphs got no character mapping at all.</summary>
         public int Unmapped { get; init; }
+
+        /// <summary>
+        /// How many glyphs the interpreter gave up part-way through, so the
+        /// Font Report can say "converted; 14 glyphs were incomplete" instead
+        /// of just "converted" (IA-206).
+        /// </summary>
+        public int GlyphsIncomplete { get; init; }
     }
 
     /// <summary>
@@ -36,10 +45,18 @@ public static class Type1Converter
     /// Where it came from, used to look for a .pfm or .afm beside it.
     /// </param>
     /// <param name="sibling">Reads a file next to the font, or returns null.</param>
+    /// <param name="ct">
+    /// Checked once per glyph. The documented ten-second per-file limit could
+    /// not interrupt this converter at all - the token was created for every
+    /// font and then only handed to the zip path, so a charstring that took
+    /// minutes took minutes. One check per glyph is the cheapest place that
+    /// actually bounds the work.
+    /// </param>
     public static Result Convert(
         ReadOnlySpan<byte> font,
         string fontPath,
-        Func<string, byte[]?> sibling)
+        Func<string, byte[]?> sibling,
+        CancellationToken ct = default)
     {
         var parsed = Type1Parser.Parse(font);
 
@@ -63,7 +80,14 @@ public static class Type1Converter
         var advances = new List<double>(names.Count);
         var bearings = new List<double>(names.Count);
 
-        var scale = Scale(parsed.FontMatrix);
+        if (!MatrixIsPlain(parsed.FontMatrix))
+        {
+            throw new FontFormatException(
+                "this font's FontMatrix scales the two axes differently or skews them, "
+                + "which this converter cannot reproduce");
+        }
+
+        var scale = XScale(parsed.FontMatrix);
         var unitsPerEm = (int)Math.Round(1.0 / scale);
 
         if (unitsPerEm is < 16 or > 16384)
@@ -71,10 +95,19 @@ public static class Type1Converter
             unitsPerEm = 1000;
         }
 
-        var notDefWidth = 0.0;
+        const double notDefWidth = 0.0;
+
+        // Glyphs the interpreter gave up part-way through. See
+        // CharStringConverter.State.Problems (IA-206).
+        var incomplete = 0;
+
+        // Total converted charstring bytes, bounded inside the loop.
+        long produced = 0;
 
         for (var index = 0; index < names.Count; index++)
         {
+            ct.ThrowIfCancellationRequested();
+
             var name = names[index];
 
             if (index == 0 && !parsed.CharStrings.ContainsKey(".notdef"))
@@ -90,14 +123,42 @@ public static class Type1Converter
             var outline = CharStringConverter.Convert(parsed, name);
             var width = outline.Width;
 
-            // An AFM's widths win over the charstring's, because an AFM is the
-            // font's published metrics and hsbw is sometimes rounded.
-            if (metrics?.Widths.TryGetValue(name, out var published) == true && published > 0)
+            if (outline.Problems > 0)
             {
-                width = published;
+                incomplete++;
             }
 
-            glyphs.Add(new CffWriter.Glyph(name, Type2Writer.Write(outline with { Width = width })));
+            // An AFM's widths win over the charstring's, because an AFM is the
+            // font's published metrics and hsbw is sometimes rounded.
+            //
+            // Scaled: AFM WX values are defined in 1/1000 em, while the
+            // charstring coordinates are in the font's own units, which the
+            // FontMatrix decides and may be anything from 16 to 16,384. The
+            // override used the published number as it stood, so a 2048-upem
+            // font got advances about half what they should be and the text
+            // overlapped (IA-204).
+            if (metrics?.Widths.TryGetValue(name, out var published) == true && published > 0)
+            {
+                width = published * unitsPerEm / 1000.0;
+            }
+
+            var charstring = Type2Writer.Write(outline with { Width = width });
+
+            // The 50 MB input cap says nothing about what comes OUT. A
+            // charstring can draw far more than it takes to describe - a flex
+            // or a long path per glyph, across thousands of glyphs - so a legal
+            // 50 MB font could ask for gigabytes of converted output with
+            // nothing to stop it.
+            produced += charstring.Length;
+
+            if (produced > Limits.MaxDecodedFontBytes)
+            {
+                throw new FileTooLargeException(
+                    "this font converts to more than "
+                    + $"{Limits.MaxDecodedFontBytes / (1024 * 1024)} MB of outlines");
+            }
+
+            glyphs.Add(new CffWriter.Glyph(name, charstring));
             advances.Add(width);
             bearings.Add(outline.LeftSideBearing);
         }
@@ -118,7 +179,14 @@ public static class Type1Converter
                 FamilyName = family,
                 Weight = parsed.Weight,
                 Notice = parsed.Notice,
-                ItalicAngle = parsed.ItalicAngle,
+                // The font's own angle when it has one, the AFM's when it does not.
+            // Metrics.ItalicAngle was parsed out of the AFM and read by
+            // nothing, so a font with a missing or wrong /ItalicAngle and a
+            // correct AFM got 0 - the right value was in hand and thrown away
+            // (IA-122).
+            ItalicAngle = parsed.ItalicAngle != 0
+                ? parsed.ItalicAngle
+                : metrics?.ItalicAngle ?? 0,
                 IsFixedPitch = parsed.IsFixedPitch || metrics?.IsFixedPitch == true,
                 UnderlinePosition = parsed.UnderlinePosition,
                 UnderlineThickness = parsed.UnderlineThickness,
@@ -170,7 +238,14 @@ public static class Type1Converter
         return new Result(sfnt, family, style, glyphs.Count)
         {
             IsSymbolFont = symbol.Count > 0 && unicode.Count == 0,
-            Unmapped = glyphs.Count - 1 - unicode.Count - symbol.Count,
+
+            // Never negative. A glyph can be reached through both the Unicode
+            // and the symbol cmap, so the two counts can add up to more than
+            // the glyph count and this arithmetic went below zero - reported as
+            // "-3 glyphs have no character mapping", which is not a thing
+            // (IA-208).
+            Unmapped = Math.Max(0, glyphs.Count - 1 - unicode.Count - symbol.Count),
+            GlyphsIncomplete = incomplete,
         };
     }
 
@@ -276,11 +351,42 @@ public static class Type1Converter
     /// The scale the FontMatrix implies, which says what the em is in font
     /// units (Section 6.6.4, step 6).
     /// </summary>
-    private static double Scale(double[] matrix)
-    {
-        // [0.001 0 0 0.001 0 0] is the usual matrix, meaning 1000 units per em.
-        var sx = matrix.Length > 0 && matrix[0] != 0 ? Math.Abs(matrix[0]) : 0.001;
+    /// <summary>
+    /// The X scale the FontMatrix implies, and nothing else.
+    /// </summary>
+    /// <remarks>
+    /// This was called <c>Scale</c> and documented as "the scale the FontMatrix
+    /// implies", and it reads matrix[0] alone: matrix[3] - the Y scale - and
+    /// matrix[1]/matrix[2] - the skew terms - were parsed out of the file and
+    /// used by nothing, so a font with [0.001 0 0 0.0005 0 0] rendered twice
+    /// as tall as intended and one that baked its italic slant into the matrix
+    /// came out upright, both in silence (IA-205).
+    /// <para>
+    /// <see cref="MatrixIsPlain"/> is what stops that now: a non-uniform or
+    /// skewed matrix is refused rather than rendered wrongly. Applying the
+    /// transform properly would mean putting it through every coordinate of
+    /// every glyph, which changes the bytes of every cached font, and is a
+    /// feature rather than a repair.
+    /// </para>
+    /// </remarks>
+    private static double XScale(double[] matrix) =>
+        matrix.Length > 0 && matrix[0] != 0 ? Math.Abs(matrix[0]) : 0.001;
 
-        return sx;
+    /// <summary>
+    /// Whether the FontMatrix only scales, uniformly, with no skew - which is
+    /// the only shape this converter can honour.
+    /// </summary>
+    private static bool MatrixIsPlain(double[] matrix)
+    {
+        if (matrix.Length < 4)
+        {
+            return true;                 // no matrix: the default is assumed
+        }
+
+        // A tolerance rather than equality, because these come out of the file
+        // as decimal text: 0.001 and 0.00100001 are the same font.
+        return Math.Abs(matrix[1]) < 1e-9
+               && Math.Abs(matrix[2]) < 1e-9
+               && Math.Abs(Math.Abs(matrix[0]) - Math.Abs(matrix[3])) < 1e-9;
     }
 }

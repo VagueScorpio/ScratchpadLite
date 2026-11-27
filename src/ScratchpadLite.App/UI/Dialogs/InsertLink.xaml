@@ -22,7 +22,7 @@
 
         <TextBlock Text="Text to show" Margin="0,0,0,4" />
 
-        <TextBox x:Name="TextBox" Margin="0,0,0,8" />
+        <TextBox x:Name="DisplayBox" Margin="0,0,0,8" />
 
         <TextBlock x:Name="Note"
                    TextWrapping="Wrap"

@@ -217,8 +217,8 @@ internal sealed class StyleResolver
         {
             Family = Same(effective.Family, _sheet.FamilyFor(sheetStyle)) ? null : effective.Family,
             SizePt = Near(effective.SizePt, sheetStyle.SizePt) ? null : effective.SizePt,
-            Bold = effective.Bold,
-            Italic = effective.Italic,
+            Bold = CharStyle.Differs(effective.Bold, sheetStyle.Bold),
+            Italic = CharStyle.Differs(effective.Italic, sheetStyle.Italic),
             Underline = effective.Underline,
             Strike = effective.Strike,
             Vertical = VerticalOf(run),

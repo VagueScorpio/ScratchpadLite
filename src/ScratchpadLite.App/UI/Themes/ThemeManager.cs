@@ -156,9 +156,33 @@ internal static class ThemeManager
         }
 
         var dark = WindowsPrefersDark();
-        if (dark != IsDark)
+        if (dark == IsDark)
+        {
+            return;
+        }
+
+        // Marshalled, because SystemEvents raises this on its own hidden-window
+        // thread - not the UI thread. SwapDictionary mutates
+        // Application.Current.Resources.MergedDictionaries and raises
+        // ThemeChanged, whose subscriber calls DarkTitleBar.Apply and then
+        // WindowInteropHelper(window).Handle on a DispatcherObject. None of
+        // that is safe off the dispatcher, the default theme is FollowWindows
+        // so it is live out of the box, and the rest of this codebase does
+        // marshal - FontRegistry.OnUi and SingleInstance both do.
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+
+        if (dispatcher is null)
+        {
+            return;        // no application to theme
+        }
+
+        if (dispatcher.CheckAccess())
         {
             SwapDictionary(dark);
+        }
+        else
+        {
+            dispatcher.BeginInvoke(() => SwapDictionary(dark));
         }
     }
 }

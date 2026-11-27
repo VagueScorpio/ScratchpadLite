@@ -24,6 +24,8 @@ namespace ScratchpadLite.App.UI.Dialogs;
 /// </remarks>
 public partial class SpecialChars : Window
 {
+    private bool _ready;
+
     private readonly List<string> _recent = [];
 
     private string _family = "Calibri";
@@ -37,7 +39,12 @@ public partial class SpecialChars : Window
             GroupBox.Items.Add(group.Name);
         }
 
+        // _ready keeps the grid from being built here. Setting SelectedIndex
+        // raises OnGroupChanged, which filled the grid before Show had been
+        // given the font - so every open built the whole grid twice, the first
+        // time in the wrong family, and the delay was visible (IA-087).
         GroupBox.SelectedIndex = 0;
+        _ready = true;
 
         Loaded += (_, _) => GroupBox.Focus();
     }
@@ -55,7 +62,7 @@ public partial class SpecialChars : Window
     /// Opens the grid on a font, with the recently used characters from
     /// settings.
     /// </summary>
-    internal void Show(string fontFamily, IEnumerable<string> recent)
+    internal void Describe(string fontFamily, IEnumerable<string> recent)
     {
         ArgumentNullException.ThrowIfNull(recent);
 
@@ -105,7 +112,13 @@ public partial class SpecialChars : Window
         FillRecent();
     }
 
-    private void OnGroupChanged(object sender, SelectionChangedEventArgs e) => FillGrid();
+    private void OnGroupChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_ready)
+        {
+            FillGrid();
+        }
+    }
 
     private void OnInsert(object sender, RoutedEventArgs e) => InsertSelected();
 

@@ -59,11 +59,31 @@ public partial class MainWindow : Window
         _settings = settings;
         _options = options;
 
+        // The other half of persisting "don't warn me again": without this the
+        // flags are written at exit and never read, which is the same as not
+        // having them. Cheap - a handful of short strings at most, and only
+        // for someone who has ticked the box.
+        foreach (var (format, silenced) in _settings.SuppressSaveWarning)
+        {
+            if (silenced)
+            {
+                DocumentSession.SilencedWarnings.Add(format);
+            }
+        }
+
         InitializeComponent();
 
-        // styles.json is written on first run so it can be edited, then read
-        // back - so a user's edits win over the built-in sheet (Section 6.5).
-        StyleSheet.WriteDefaultIfMissing(AppPaths.StylesFile);
+        // A user's edits win over the built-in sheet (Section 6.5). Reading is
+        // all this needs: LoadOrDefault falls back to the embedded sheet when
+        // the file is absent, so the copy that gives the user something to
+        // edit does not have to happen before the first frame.
+        //
+        // It used to (IA-069). Section 2.1 allows the single-instance check,
+        // paths, settings, theme and window on that path and nothing else, and
+        // WriteDefaultIfMissing is a File.Exists plus - on first run - a read
+        // of the embedded resource and a file write, which is the one thing
+        // here that could be slow on the USB stick this program is built to
+        // run from. It is at OnContentRendered now.
         _styles = StyleSheet.LoadOrDefault(AppPaths.StylesFile);
 
         RestorePlacement();
@@ -107,14 +127,31 @@ public partial class MainWindow : Window
         // activating one raises the events that use it.
         _tabs.Activate(_tabs.Add());
 
-        Status.ZoomChanged += (_, zoom) => Editor.Zoom = zoom;
+        // The setting follows the slider, so a tab opened later starts at the
+        // zoom in front of the user rather than the one the app launched with.
+        // Zoom is per-EditorView and was only ever written back in OnClosing,
+        // from whichever tab happened to be active, so ApplyDefaults handed
+        // every new tab the STARTUP value (IA-234).
+        Status.ZoomChanged += (_, zoom) =>
+        {
+            Editor.Zoom = zoom;
+            _settings = _settings with { Zoom = zoom };
+        };
         Status.AutoSaveToggled += (_, on) => SetAutoSave(on);
-        AutoSaveMenuItem.Click += (_, _) => ToggleAutoSave();
+        // Through the command, which was bound and never raised by anything -
+        // while the menu item had a Click handler of its own, so there were
+        // two paths to one method and only one of them was live (IA-227).
+        AutoSaveMenuItem.Command = Commands.ToggleAutoSave;
         Status.ShowZoomWithoutRaising(_settings.Zoom);
         Status.ShowLanguage(_settings.SpellCheckLanguage);
         Status.Visibility = _settings.ShowStatusBar ? Visibility.Visible : Visibility.Collapsed;
 
-        ThemeManager.ThemeChanged += (_, dark) => DarkTitleBar.Apply(this, dark);
+        // Named rather than a lambda, so OnClosing can take it off again. These
+        // three are static events, and a subscription to a static event keeps
+        // the window alive: harmless in the product, where there is one window
+        // for the life of the process, and it accumulates across a test run
+        // that opens hundreds (IA-229).
+        ThemeManager.ThemeChanged += OnSystemThemeChanged;
 
         // The title bar attribute needs a window handle, which does not exist
         // until the window is sourced, so the theme applied during startup has
@@ -135,7 +172,28 @@ public partial class MainWindow : Window
     /// The editor showing now. Every command reads this when it runs, which is
     /// what makes one set of bindings work for every tab (Section 6.12).
     /// </summary>
-    internal EditorView Editor => _tabs.ViewFor(_tabs.Active!);
+    /// <remarks>
+    /// The <c>!</c> asserts that there is always an active tab. That holds:
+    /// the constructor opens one before the window is shown, and closing the
+    /// last tab opens a fresh empty one rather than leaving none - so the
+    /// window never exists without one. But it is a guarantee the type system
+    /// does not carry (IA-235), and the window between <c>_tabs</c> being
+    /// assigned and the first tab being added is real, however short. Every
+    /// path into it was traced for a dispatcher pump and none was found, which
+    /// is why this is a note and not a bug.
+    /// <para>
+    /// The throw below is what turns "latent" into "reported": if a future
+    /// change ever does reach here with no active tab, the message says which
+    /// invariant broke instead of raising a
+    /// <see cref="NullReferenceException"/> several frames further on, inside
+    /// a command, where it would read as a tab-manager fault.
+    /// </para>
+    /// </remarks>
+    internal EditorView Editor => _tabs.ViewFor(
+        _tabs.Active
+        ?? throw new InvalidOperationException(
+            "the window has no active tab; one is opened before it is shown and closing "
+            + "the last one opens another, so this means that invariant has been broken"));
 
     /// <summary>The active editor's RichTextBox, which is what the commands take.</summary>
     private RichTextBox Rtb => Editor.Editor;
@@ -196,9 +254,23 @@ public partial class MainWindow : Window
 
         // The matches belonged to the document that was showing.
         _matches = [];
-        _matchesFor = null;
+
+        // So did the resize handles. They live in static fields and the adorner
+        // holds the editor it was made for, so leaving them on means this tab
+        // shows another document's handles and the other document cannot be
+        // collected.
+        ScratchpadLite.App.Editor.ImageSupport.Remove();
 
         RecountMatches();
+
+        // Three things on screen belonged to the document that was showing and
+        // were left standing: the word and character counts, the missing-fonts
+        // bar, and the AutoSave tooltip (IA-222). Each is a statement about a
+        // document, and after a tab switch each was a statement about the wrong
+        // one - which is worse than showing nothing, because it looks right.
+        Editor.RecountNow();
+        ShowMissingFonts(session.FontsUsed);
+        Status.ShowAutoSaveWithoutRaising(_autoSave.Enabled, _autoSave.TooltipFor(session));
     }
 
     /// <summary>A tab was clicked: show it, and read its file if it has not been read.</summary>
@@ -245,6 +317,34 @@ public partial class MainWindow : Window
 
     // ------------------------------------------------------------ commands --
 
+    /// <summary>
+    /// Binds one command. Deliberately without a <c>try</c> around
+    /// <paramref name="execute"/>.
+    /// </summary>
+    /// <remarks>
+    /// Section 9 is the reason: a fault this window did not expect is a
+    /// programming error, and swallowing it here would turn a crash with a log
+    /// line and a stack trace into a menu item that quietly does nothing - the
+    /// worst of the two for everyone, the user included.
+    /// <para>
+    /// That looks like a disagreement with itself, because several handlers
+    /// <em>do</em> catch and report (IA-233). It is not: the line is where the
+    /// work leaves this program. Open, save, print, export, insert-image, the
+    /// recovery writes and the user dictionary all depend on a file, a printer
+    /// or a disk, and they fail for reasons the user caused and can fix - a
+    /// file that is not what its name says, a printer that is off, a full
+    /// disk - so each of those reports and carries on, three of them through
+    /// an exception type built for the purpose (<c>OpenException</c>,
+    /// <c>PrintFailed</c>, <c>ImageException</c>). Everything else here is
+    /// in-memory editing, where there is no such failure and an exception
+    /// means a bug.
+    /// </para>
+    /// <para>
+    /// So: a new command that reaches outside the process catches and reports
+    /// at its own call site; a new command that only edits the document gets
+    /// no guard, and this method must not grow one.
+    /// </para>
+    /// </remarks>
     private void Bind(RoutedUICommand command, Action<object?> execute, Func<bool>? canExecute = null) =>
         CommandBindings.Add(new CommandBinding(
             command,
@@ -519,6 +619,7 @@ public partial class MainWindow : Window
             {
                 Editor.Zoom = zoom;
                 Status.ShowZoomWithoutRaising(Editor.Zoom);
+                _settings = _settings with { Zoom = Editor.Zoom };
             }
         });
 
@@ -526,6 +627,7 @@ public partial class MainWindow : Window
         {
             Editor.Zoom = 1.0;
             Status.ShowZoomWithoutRaising(Editor.Zoom);
+            _settings = _settings with { Zoom = Editor.Zoom };
         });
 
         Bind(Commands.ToggleStatusBar, _ =>
@@ -680,6 +782,17 @@ public partial class MainWindow : Window
             return;
         }
 
+        // The user's copy of the style sheet, so there is a file to edit
+        // (Section 6.5). Off the startup path (IA-069) and deliberately after
+        // the --measure-startup return: a measurement run must not be the run
+        // that creates it, or the first real launch pays a cost the
+        // measurement did not.
+        //
+        // This window already holds the sheet it is using, so writing the
+        // file now changes nothing on screen until the next launch, which is
+        // what "never overwrites" meant all along.
+        StyleSheet.WriteDefaultIfMissing(AppPaths.StylesFile);
+
         FontRegistry.FontsChanged += OnFontsChanged;
         FontRegistry.PreparationProgress += OnFontProgress;
         FontRegistry.StartBackgroundPreparation();
@@ -808,7 +921,7 @@ public partial class MainWindow : Window
     {
         var dialog = new Dialogs.ParagraphDialog { Owner = this };
 
-        dialog.Show(FormatCommands.ReadParagraph(Rtb));
+        dialog.Describe(FormatCommands.ReadParagraph(Rtb));
 
         if (dialog.ShowDialog() == true)
         {
@@ -829,7 +942,7 @@ public partial class MainWindow : Window
     {
         if (_specialChars is not null)
         {
-            _specialChars.Show(CaretFontFamily(), _settings.RecentCharacters);
+            _specialChars.Describe(CaretFontFamily(), _settings.RecentCharacters);
             _specialChars.Activate();
 
             return;
@@ -847,7 +960,7 @@ public partial class MainWindow : Window
 
         _specialChars = dialog;
 
-        dialog.Show(CaretFontFamily(), _settings.RecentCharacters);
+        dialog.Describe(CaretFontFamily(), _settings.RecentCharacters);
         dialog.Show();
     }
 
@@ -990,6 +1103,12 @@ public partial class MainWindow : Window
             ShowInTaskbar = false,
         };
 
+        // Every dialog in the app sets these two, and this one - built in code
+        // rather than in XAML - set neither, so in the Dark theme it opened
+        // light grey with the picker's dark popup inside it (IA-084).
+        window.SetResourceReference(BackgroundProperty, "WindowBackground");
+        window.SetResourceReference(ForegroundProperty, "WindowForeground");
+
         picker.ColorChosen += (_, color) =>
         {
             TableCommands.SetShading(Editor.Editor, color);
@@ -1117,6 +1236,8 @@ public partial class MainWindow : Window
         ToolbarRow2Item.IsChecked = _settings.ShowToolbarRow2;
     }
 
+    private void OnSystemThemeChanged(object? sender, bool dark) => DarkTitleBar.Apply(this, dark);
+
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         // Asked before anything is saved, so Cancel leaves the window open with
@@ -1154,6 +1275,14 @@ public partial class MainWindow : Window
             WindowHeight = restoreBounds.Height,
             WindowMaximized = WindowState == WindowState.Maximized,
             Zoom = Editor.Zoom,
+
+            // "Don't warn me again for this format" reads as permanent and was
+            // being kept in a static HashSet that went with the process, so the
+            // warning came back every launch. Settings.SuppressSaveWarning was
+            // built for exactly this - documented as such - and had one
+            // reference in the whole repository: its own declaration.
+            SuppressSaveWarning = DocumentSession.SilencedWarnings
+                .ToDictionary(name => name, _ => true, StringComparer.OrdinalIgnoreCase),
         };
 
         // What to reopen next launch, when the setting asks for it
@@ -1165,6 +1294,18 @@ public partial class MainWindow : Window
         {
             PasteFilter.Detach(view.Editor);
         }
+
+        // The static events, which keep this window alive while they hold a
+        // handler of its (IA-229).
+        ThemeManager.ThemeChanged -= OnSystemThemeChanged;
+        FontRegistry.FontsChanged -= OnFontsChanged;
+        FontRegistry.PreparationProgress -= OnFontProgress;
+
+        // And the font watcher, the debounce timer and the preparation token.
+        // FontRegistry.Stop existed and nothing called it, so process exit did
+        // the releasing - which works, and leaves a FileSystemWatcher live
+        // across a test run that opens hundreds of windows (IA-111).
+        FontRegistry.Stop();
 
         // Last, and only on a close that got this far: the recovery folder is
         // deleted here, and a run that ended any other way leaves it for the
@@ -1224,7 +1365,7 @@ public partial class MainWindow : Window
     {
         // Opening the folder is also what creates it on a first run, and it
         // never touches what is already in there (Section 6.1).
-        var dir = AppPaths.FontDir;
+        var dir = AppPaths.EnsureFontDir();
         Process.Start(new ProcessStartInfo(dir) { UseShellExecute = true });
     }
 
@@ -1259,7 +1400,13 @@ public partial class MainWindow : Window
 
         var words = EditorView.CountWords(text);
         var characters = text.Replace("\r", string.Empty).Replace("\n", string.Empty).Length;
-        var paragraphs = document.Blocks.Count;
+
+        // Paragraphs in document ORDER, through lists and table cells.
+        // document.Blocks.Count counts top-level blocks, so a whole table was
+        // 1, a whole list was 1, and the paragraphs inside either counted as
+        // none (IA-231) - which for a document that is mostly a table reported
+        // a number with nothing to do with what the user can see.
+        var paragraphs = CountParagraphs(document.Blocks);
 
         MessageBox.Show(
             this,
@@ -1271,6 +1418,56 @@ public partial class MainWindow : Window
             "Word Count",
             MessageBoxButton.OK,
             MessageBoxImage.Information);
+    }
+
+    /// <summary>
+    /// Every paragraph in these blocks, including those inside list items and
+    /// table cells. See <see cref="ShowWordCount"/> (IA-231).
+    /// </summary>
+    private static int CountParagraphs(System.Windows.Documents.BlockCollection blocks)
+    {
+        var total = 0;
+
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case System.Windows.Documents.Paragraph:
+                    total++;
+                    break;
+
+                case System.Windows.Documents.List list:
+                    foreach (var item in list.ListItems)
+                    {
+                        total += CountParagraphs(item.Blocks);
+                    }
+
+                    break;
+
+                case System.Windows.Documents.Table table:
+                    foreach (var group in table.RowGroups)
+                    {
+                        foreach (var row in group.Rows)
+                        {
+                            foreach (var cell in row.Cells)
+                            {
+                                total += CountParagraphs(cell.Blocks);
+                            }
+                        }
+                    }
+
+                    break;
+
+                case System.Windows.Documents.Section section:
+                    total += CountParagraphs(section.Blocks);
+                    break;
+
+                default:
+                    break;
+            }
+        }
+
+        return total;
     }
 
     /// <summary>
@@ -1293,29 +1490,19 @@ public partial class MainWindow : Window
             MessageBoxImage.Information);
     }
 
-    private void ShowAbout()
-    {
-        var version = Assembly.GetExecutingAssembly()
-                          .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-                          ?.InformationalVersion
-                      ?? "unknown";
-
-        var startup = StartupTimer.ElapsedMs is { } ms ? $"{ms:F0} ms" : "not measured";
-
-        MessageBox.Show(
-            this,
-            $"""
-             Scratchpad Lite {version}
-
-             Last startup: {startup}
-             Data folder: {AppPaths.DataDir}
-             Font folder: {AppPaths.FontDir}
-             Portable: {(AppPaths.IsPortable ? "yes" : "no")}
-             """,
-            "About Scratchpad Lite",
-            MessageBoxButton.OK,
-            MessageBoxImage.Information);
-    }
+    /// <summary>Help, About (Section 8.1).</summary>
+    /// <remarks>
+    /// Shows the About window, which existed complete - XAML, code-behind and
+    /// all - and was never constructed by anything: Help, About was a
+    /// MessageBox built from the same facts. Not a close call between two
+    /// designs. The window shows everything the message box did plus the
+    /// program folder and the reason portable mode is off, its text can be
+    /// selected and copied, which is the whole point of showing someone a
+    /// folder path they may need to quote, and it is themed. The message box
+    /// also duplicated the version lookup that the window already had.
+    /// </remarks>
+    private void ShowAbout() =>
+        new Dialogs.About { Owner = this }.ShowDialog();
 }
 
 /// <summary>

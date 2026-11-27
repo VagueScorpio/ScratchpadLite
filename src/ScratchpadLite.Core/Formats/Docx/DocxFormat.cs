@@ -14,7 +14,7 @@ namespace ScratchpadLite.Core.Formats.Docx;
 /// setting it uses the built-in sheet, which is right for the tests and for a
 /// first run.
 /// </remarks>
-public sealed class DocxFormat : IFormatHandler
+public sealed class DocxFormat : IFormatHandler, IStyledFormat, IPackagedFormat
 {
     /// <summary>
     /// The style sheet to match against. Set by the app once styles.json has

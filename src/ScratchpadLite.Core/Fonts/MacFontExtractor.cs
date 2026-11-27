@@ -149,9 +149,11 @@ public static class MacFontExtractor
         }
 
         var map = fork.Slice(mapOffset, mapLength);
+        // The name list is at map[26..]. It is not read: resource NAMES are not
+        // needed here, only the POST and sfnt resources themselves, and
+        // binding it only to discard it read as if something more were planned
+        // (IA-093).
         var typeListOffset = BinaryPrimitives.ReadUInt16BigEndian(map[24..]);
-        var nameListOffset = BinaryPrimitives.ReadUInt16BigEndian(map[26..]);
-        _ = nameListOffset;
 
         if (typeListOffset > map.Length - 2)
         {
@@ -164,6 +166,10 @@ public static class MacFontExtractor
 
         var sfnts = new List<byte[]>();
         var postPieces = new List<(ushort Id, byte[] Data)>();
+
+        // Every resource copied out of this container, added up. See the check
+        // inside the loop for why the per-resource cap is not enough.
+        long extracted = 0;
 
         for (var i = 0; i < typeCount; i++)
         {
@@ -218,7 +224,23 @@ public static class MacFontExtractor
                     continue;
                 }
 
+                // Per resource AND accumulated.
+                //
+                // The per-resource check on its own bounds nothing useful: a
+                // container can declare any number of resources that each sit
+                // under the cap, and nothing stopped two references pointing at
+                // the same bytes, so the same megabytes could be copied out
+                // again and again. Only the running total closes that.
                 Limits.CheckDecodedFontSize(length);
+
+                extracted += length;
+
+                if (extracted > Limits.MaxDecodedFontBytes)
+                {
+                    throw new FileTooLargeException(
+                        "this font container unpacks to more than "
+                        + $"{Limits.MaxDecodedFontBytes / (1024 * 1024)} MB");
+                }
 
                 var bytes = fork.Slice(at + 4, length).ToArray();
 
@@ -272,6 +294,16 @@ public static class MacFontExtractor
     /// segment. Joining them in ID order and wrapping the result in PFB segment
     /// headers gives something <see cref="Type1.Type1Converter"/> can read, so
     /// the Type 1 path is shared rather than duplicated.
+    /// <para>
+    /// A container may hold several Type 1 families, each with its own run of
+    /// POST resources, and this used to concatenate every resource in the file
+    /// into one ASCII and one binary stream and return a single PFB (IA-170).
+    /// Two fonts in one .dfont therefore produced one PostScript program with
+    /// two eexec sections in it: the converter saw a malformed font and the
+    /// user got one failure row instead of two fonts. The runs are split on the
+    /// type-5 end marker, which is what it is for, and on a gap in the ID
+    /// sequence, which is how the families are laid out.
+    /// </para>
     /// </remarks>
     private static List<byte[]> JoinPostResources(List<(ushort Id, byte[] Data)> pieces)
     {
@@ -280,15 +312,26 @@ public static class MacFontExtractor
             return [];
         }
 
+        var fonts = new List<byte[]>();
         var ascii = new MemoryStream();
         var binary = new MemoryStream();
+        int? previousId = null;
 
-        foreach (var (_, data) in pieces.OrderBy(p => p.Id))
+        foreach (var (id, data) in pieces.OrderBy(p => p.Id))
         {
             if (data.Length < 2)
             {
                 continue;
             }
+
+            // A break in the numbering starts a new font, the same way the end
+            // marker does.
+            if (previousId is { } last && id > last + 1 && (ascii.Length > 0 || binary.Length > 0))
+            {
+                Finish();
+            }
+
+            previousId = id;
 
             var type = data[0];
             var body = data.AsSpan(2);
@@ -302,15 +345,32 @@ public static class MacFontExtractor
                     binary.Write(body);
                     break;
                 case 5:
-                    break;        // end marker
+                    Finish();
+                    break;
             }
         }
 
-        if (ascii.Length == 0 && binary.Length == 0)
-        {
-            return [];
-        }
+        Finish();
 
+        return fonts;
+
+        void Finish()
+        {
+            if (ascii.Length == 0 && binary.Length == 0)
+            {
+                return;
+            }
+
+            fonts.Add(BuildPfb(ascii, binary));
+
+            ascii = new MemoryStream();
+            binary = new MemoryStream();
+        }
+    }
+
+    /// <summary>One PFB from the ASCII and binary halves of one font.</summary>
+    private static byte[] BuildPfb(MemoryStream ascii, MemoryStream binary)
+    {
         var pfb = new MemoryStream();
         WriteSegment(pfb, 1, ascii);
         WriteSegment(pfb, 2, binary);
@@ -334,7 +394,7 @@ public static class MacFontExtractor
         pfb.WriteByte(0x80);
         pfb.WriteByte(0x03);
 
-        return [pfb.ToArray()];
+        return pfb.ToArray();
     }
 
     private static void WriteSegment(Stream pfb, byte type, MemoryStream body)

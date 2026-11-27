@@ -25,16 +25,17 @@ public static class ZipFontSource
     /// <summary>One font found inside an archive.</summary>
     public sealed record Member(string EntryName, byte[] Bytes, FontFileKind Kind);
 
-    public static IReadOnlyList<(string EntryName, byte[] Bytes, FontFileKind Kind)> Extract(
-        string zipPath,
-        CancellationToken ct) =>
-        Read(zipPath, ct).Select(m => (m.EntryName, m.Bytes, m.Kind)).ToList();
-
     /// <summary>
     /// Reads every font entry out of the archive. Non-font entries are left
     /// out; licence files are returned so the licence generator can read them.
     /// </summary>
-    public static IReadOnlyList<Member> Read(string zipPath, CancellationToken ct, int depth = 0)
+    /// <remarks>
+    /// The `int depth = 0` parameter this used to take was never read and never
+    /// passed by any caller; the one-level-only rule is enforced in
+    /// ForEachMember instead. An `Extract` wrapper beside it had no references
+    /// anywhere, not even in tests (IA-093).
+    /// </remarks>
+    internal static IReadOnlyList<Member> Read(string zipPath, CancellationToken ct)
     {
         var members = new List<Member>();
         ForEachMember(zipPath, ct, members.Add);
@@ -68,10 +69,10 @@ public static class ZipFontSource
     /// lookup costs nothing; reading ahead to collect them all would mean
     /// holding the whole archive, which is what this method exists to avoid.
     /// </remarks>
-    public static void ForEachMember(
+    internal static void ForEachMember(
         string zipPath,
         CancellationToken ct,
-        Action<Member, Func<string, byte[]?>> onMember)
+        Action<Member, SiblingFiles> onMember)
     {
         ArgumentException.ThrowIfNullOrEmpty(zipPath);
         ArgumentNullException.ThrowIfNull(onMember);
@@ -80,6 +81,40 @@ public static class ZipFontSource
 
         using var archive = ZipFile.OpenRead(zipPath);
         Limits.CheckZip(archive);
+
+        // Built once for the whole archive. A sibling lookup used to scan every
+        // entry linearly, which inside a 10,000-entry zip cost four such scans
+        // per metrics member (IA-167).
+        var byName = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var candidate in archive.Entries)
+        {
+            byName.TryAdd(candidate.FullName, candidate);
+        }
+
+        ZipArchiveEntry? Find(string wanted) =>
+            byName.GetValueOrDefault(wanted.Replace(Path.DirectorySeparatorChar, '/'));
+
+        var siblings = new SiblingFiles(
+            wanted =>
+            {
+                if (Find(wanted) is not { } candidate
+                    || candidate.Length > Limits.MaxFontFileBytes)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return Read(candidate);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException)
+                {
+                    return null;
+                }
+            },
+            wanted => Find(wanted) is { } candidate
+                      && candidate.Length <= Limits.MaxFontFileBytes);
 
         foreach (var entry in archive.Entries)
         {
@@ -124,30 +159,7 @@ public static class ZipFontSource
                 continue;
             }
 
-            onMember(
-                new Member(entry.FullName, bytes, kind),
-                wanted =>
-                {
-                    var name = wanted.Replace(Path.DirectorySeparatorChar, '/');
-
-                    foreach (var candidate in archive.Entries)
-                    {
-                        if (string.Equals(candidate.FullName, name, StringComparison.OrdinalIgnoreCase)
-                            && candidate.Length <= Limits.MaxFontFileBytes)
-                        {
-                            try
-                            {
-                                return Read(candidate);
-                            }
-                            catch (Exception ex) when (ex is InvalidDataException or IOException)
-                            {
-                                return null;
-                            }
-                        }
-                    }
-
-                    return null;
-                });
+            onMember(new Member(entry.FullName, bytes, kind), siblings);
         }
     }
 
@@ -158,7 +170,19 @@ public static class ZipFontSource
     private static byte[] Read(ZipArchiveEntry entry)
     {
         using var stream = entry.Open();
-        using var buffer = new MemoryStream(capacity: (int)Math.Min(entry.Length, Limits.MaxFontFileBytes));
+
+        // The capacity hint is clamped to something a font really is, rather
+        // than to the cap. It used to be min(entry.Length, 50 MB), and
+        // entry.Length is the number the comment below says must not be
+        // trusted - so an entry declaring 50 MB took a 50 MB allocation up
+        // front and then delivered a hundred bytes. An archive of ten thousand
+        // such entries did that ten thousand times. The copy below grows the
+        // buffer when a font really is bigger; that costs one reallocation in
+        // the rare case instead of a huge one in every case.
+        const int CapacityHint = 256 * 1024;
+
+        using var buffer = new MemoryStream(
+            capacity: (int)Math.Clamp(entry.Length, 0, CapacityHint));
 
         // Copied with its own cap rather than trusting entry.Length, which is
         // taken from the archive's own directory and need not be true.
@@ -166,15 +190,21 @@ public static class ZipFontSource
         var chunk = new byte[81920];
         int read;
 
-        while ((read = stream.Read(chunk, 0, (int)Math.Min(chunk.Length, remaining))) > 0)
+        while (remaining > 0
+               && (read = stream.Read(chunk, 0, (int)Math.Min(chunk.Length, remaining))) > 0)
         {
             buffer.Write(chunk, 0, read);
             remaining -= read;
+        }
 
-            if (remaining <= 0)
-            {
-                throw new InvalidDataException("the entry is larger than its directory claims");
-            }
+        // Asked after the budget is spent, not while spending it. The old
+        // check threw as soon as `remaining` reached zero, so an entry of
+        // exactly MaxFontFileBytes - a legal font, right on the limit - was
+        // rejected for being one byte too big. One more byte available here is
+        // the only thing that actually proves it is over.
+        if (stream.ReadByte() >= 0)
+        {
+            throw new InvalidDataException("the entry is larger than its directory claims");
         }
 
         return buffer.ToArray();

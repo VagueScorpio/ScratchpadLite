@@ -17,12 +17,20 @@
                            FontFamily="{DynamicResource IconFont}"
                            FontSize="14"
                            VerticalAlignment="Center" />
+                <!-- Collapsed until ShowCurrent is called. The two toolbar
+                     pickers never call it - Toolbars.UpdateFrom refreshes every
+                     other indicator and cannot refresh this one, because
+                     FormatState carries no colour at all - so the swatch sat
+                     beside them as an empty bordered box for the life of the
+                     app, reading as a broken indicator (IA-077). The cell
+                     shading window does call it, and there it shows. -->
                 <Border x:Name="CurrentSwatch"
                         Width="12"
                         Height="12"
                         Margin="4,0,0,0"
                         BorderThickness="1"
                         BorderBrush="{DynamicResource BorderBrushSoft}"
+                        Visibility="Collapsed"
                         VerticalAlignment="Center" />
             </StackPanel>
         </ToggleButton>

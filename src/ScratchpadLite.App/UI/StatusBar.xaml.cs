@@ -49,13 +49,26 @@ public partial class StatusBar : UserControl
     private bool _suppressAutoSave;
 
     /// <summary>
+    /// What the AutoSave switch says when there is no particular reason to say
+    /// anything else. The same sentence <c>AutoSave.TooltipFor</c> ends with.
+    /// </summary>
+    private const string PlainAutoSaveTooltip =
+        "AutoSave writes the real file. Crash recovery is always on and is separate.";
+
+    /// <summary>
     /// Shows the AutoSave switch as it is, without raising the event.
     /// </summary>
     /// <param name="on">Whether AutoSave is on.</param>
     /// <param name="tooltip">
     /// Why it is not saving the document in front, when it is not
-    /// (Section 6.13.2). Null keeps the plain explanation.
+    /// (Section 6.13.2). Null restores the plain explanation.
     /// </param>
+    /// <remarks>
+    /// Null used to leave the tooltip alone, under a comment saying it "keeps
+    /// the plain explanation" - so it kept the LAST explanation instead, and a
+    /// reason that had stopped being true stayed on screen for the rest of the
+    /// session (IA-230).
+    /// </remarks>
     internal void ShowAutoSaveWithoutRaising(bool on, string? tooltip)
     {
         _suppressAutoSave = true;
@@ -64,10 +77,7 @@ public partial class StatusBar : UserControl
             AutoSaveToggle.IsChecked = on;
             AutoSaveToggle.Content = on ? "AutoSave: On" : "AutoSave: Off";
 
-            if (tooltip is { Length: > 0 })
-            {
-                AutoSaveToggle.ToolTip = tooltip;
-            }
+            AutoSaveToggle.ToolTip = tooltip is { Length: > 0 } ? tooltip : PlainAutoSaveTooltip;
         }
         finally
         {
