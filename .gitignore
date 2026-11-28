@@ -31,6 +31,15 @@ tests/Fixtures/Docs/*
 # and publishing the spec is the user's call, not a side effect of git add -A.
 docs/*Blueprint*.md
 
+# The maintainer's own list of outstanding work. Same rule as the blueprint,
+# same reason: it lives here so a session can read it, and it is nobody else's
+# business. It was committed once, by me, without being asked - the request was
+# for a document, not for a published one - and removed from the pushed history
+# the same day. Do not commit it, and do not add a pointer to it from a file
+# that IS committed. build.ps1 excludes it from the source zip, which is the
+# other door onto a public release.
+WHATS_LEFT.md
+
 # The audit's pre-fix copies of the files it changed. The report, the per-batch
 # findings and the coverage ledger ARE committed - they are the record. These
 # 57 copies are not: git already holds every one of them, byte-identical, at

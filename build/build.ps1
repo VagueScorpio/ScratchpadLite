@@ -349,9 +349,16 @@ $sourceFiles = Get-ChildItem $repo -Recurse -File -Force | Where-Object {
     # it in here would publish it anyway through the other door.
     $isBlueprint = $relative -like 'docs\*Blueprint*.md'
 
+    # The maintainer's own list of outstanding work, for the same reason and
+    # through the same door: .gitignore keeps it out of the public repository,
+    # and this keeps it out of the zip attached to a public release. Note that
+    # the walk above uses -Force, so being gitignored is not enough on its own.
+    $isPrivateNotes = $relative -eq 'WHATS_LEFT.md'
+
     $isBundle = $_.Name -like 'ScratchpadLite-v*.zip'
 
-    -not ($inExcludedDir -or $isFontBinary -or $isFixture -or $isBundle -or $isBlueprint)
+    -not ($inExcludedDir -or $isFontBinary -or $isFixture -or $isBundle -or
+          $isBlueprint -or $isPrivateNotes)
 }
 
 # FILES.txt used to be written into the repository root and deleted seventeen

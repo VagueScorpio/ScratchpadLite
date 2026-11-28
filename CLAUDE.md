@@ -1,7 +1,9 @@
 # Scratchpad Lite — notes for a Claude Code session
 
 A portable Windows word processor: C# / WPF / .NET 10, shipping as one
-self-contained `.exe`. Finished through Phase 10; `v1.10` is released.
+self-contained `.exe`. Finished through Phase 10, which was the last one.
+`v1.11` is the newest release; `main` is at v1.14, and v1.12, v1.13 and v1.14
+are pushed but untagged, so nothing has built them on a clean runner.
 
 Read these before changing anything:
 
@@ -11,6 +13,11 @@ Read these before changing anything:
 | Why every version did what it did | `CHANGELOG.txt` |
 | What is checked and what still needs a person | `QA_CHECKLIST.md` |
 | What the program cannot do, with reasons | `USER_GUIDE.md` (Known limitations) |
+
+Asked what is outstanding, work it out from those files, the audit report's own
+open lists, `git tag`, `gh release list` and `gh pr list` — and when you write
+the answer down, check `.gitignore` before committing it. Not everything in this
+working folder belongs in a public repository.
 
 ## The blueprint is not public, on purpose
 
