@@ -132,7 +132,7 @@ public class DocxDepthTests
 
         Assert.True(deepestThatRead > 0, "some nesting has to read");
         Assert.NotNull(refused);
-        Assert.Contains("nests its elements", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("nests its content", refused.Message, StringComparison.Ordinal);
     }
 
     /// <summary>

@@ -143,7 +143,7 @@ test-only packages grouped into separate pull requests.
 ## Building and testing
 
 ```powershell
-dotnet test ScratchpadLite.slnx        # 1174 locally: 591 Core + 583 App
+dotnet test ScratchpadLite.slnx        # 1183 locally: 600 Core + 583 App
 ./build/build.ps1                      # publish, measure startup, both zips
 ./build/build.ps1 -SkipTests           # publish only
 ```
@@ -160,7 +160,7 @@ there because one test forgot this.
 **Two different things both get called "stepping aside", and they are worth
 keeping apart.** Measured on 2026-11-19 by moving the fixture folder away, and
 re-measured the same way after the second audit pass (2026-11-26), the third
-(2026-11-27) and v1.13 (2026-11-28).
+(2026-11-27), v1.13 and v1.14 (both 2026-11-28).
 
 The folder to move is the **copy in the test project's output**, not the one in
 the repository: `FontFixtures.Dropped` reads
@@ -174,7 +174,7 @@ higher number and conclude the twelve below are wrong.)
 
 - **Twelve `[Theory]` cases disappear** when the font fixtures are absent,
   because their data source yields nothing. These are the only ones that change
-  the total: **591 Core with fixtures, 579 without.** CI, which has no fixtures,
+  the total: **600 Core with fixtures, 588 without.** CI, which has no fixtures,
   sees the lower number.
 - **About twenty more test methods run and return early**, and still report as
   passed. They do not move the count at all, so no total will ever reveal them.
@@ -200,6 +200,15 @@ startup and memory numbers are a smoke test, not the budget check.
 v1.10's assets were built locally and attached by hand, so their published
 SHA-256s match the documented build; its tag stays at the Phase 10 commit
 rather than being moved onto the later test fix.
+
+**The builds are not reproducible, and a hash in `CHANGELOG.txt` names an
+archive rather than a source tree.** Measured for v1.14: the same commit built
+twice, a minute apart, on this machine, gave different SHA-256s for both zips.
+So do not treat a documented hash as something a reader can check by building,
+do not "verify" a release by rebuilding and comparing, and do not quote a hash
+from an earlier build of the same version. Quote the build you are shipping.
+Filed as `IV-008`; making the archives deterministic is a job of its own and
+nobody has asked for it.
 
 **The release is not QA-complete.** Seventeen of the twenty-three checks in
 `QA_CHECKLIST.md` have a part only a person can do, and none of them has been

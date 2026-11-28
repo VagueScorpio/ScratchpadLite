@@ -377,14 +377,26 @@ internal static class SingleInstance
         const int maxFiles = 64;
         const int maxLength = 1024;
 
+        // Lines read, not files kept. The loop used to stop at maxFiles through
+        // its own condition, which is why the count below could be honest about
+        // an over-long path and silent about the sixty-fifth file - the same
+        // discard IA-113 fixed, left in the sibling case (IV-004). Counting
+        // what is refused means reading past the cap, so the read needs a bound
+        // of its own; this one is far above any real delivery and still finite.
+        const int maxLines = 4096;
+
         var files = new List<string>();
         var dropped = 0;
+        var overflowed = false;
+        var lines = 0;
 
         using var reader = new StreamReader(
             stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), detectEncodingFromByteOrderMarks: false);
 
-        while (files.Count < maxFiles && reader.ReadLine() is { } line)
+        while (lines < maxLines && reader.ReadLine() is { } line)
         {
+            lines++;
+
             if (line.Length == 0)
             {
                 break;
@@ -403,6 +415,22 @@ internal static class SingleInstance
                 Log.Warn(
                     $"a forwarded path was {line.Length} characters, over the {maxLength} "
                     + "limit, and was not opened");
+
+                dropped++;
+
+                continue;
+            }
+
+            if (files.Count >= maxFiles)
+            {
+                if (!overflowed)
+                {
+                    Log.Warn(
+                        $"more than {maxFiles} paths arrived in one delivery; the rest "
+                        + "were not opened");
+
+                    overflowed = true;
+                }
 
                 dropped++;
 

@@ -109,9 +109,7 @@ internal static class FlowWalker
     {
         if (depth > Limits.MaxBlockDepth)
         {
-            throw new DocumentTooDeepException(
-                $"This document nests its content more than {Limits.MaxBlockDepth} deep, "
-                + "which is past what can be saved safely.");
+            throw DocumentTooDeepException.Nesting("This document", "saved");
         }
     }
 

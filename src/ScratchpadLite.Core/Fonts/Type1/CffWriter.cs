@@ -211,14 +211,33 @@ public static class CffWriter
             dict.Add(OpIsFixedPitch);
         }
 
-        if (info.ItalicAngle != 0)
+        // Non-finite is checked, not assumed: the angle arrives from a parsed
+        // font, and writing "NaN" or "Infinity" through AddReal would produce
+        // nibbles no parser can read, in a file this program signs its name to.
+        // Dropping the operator leaves CFF's own default of 0.
+        if (double.IsFinite(info.ItalicAngle) && info.ItalicAngle != 0)
         {
-            // AddReal, so the fraction survives (IA-060). This rounded to a
+            // A real, so the fraction survives (IA-060). This rounded to a
             // whole degree while SfntTables writes the same angle into `post`
             // as 16.16 fixed point - so a font at -9.5 degrees reported -10
             // here and -9.5 there, two different answers about one font in one
             // file this program wrote.
-            AddReal(dict, info.ItalicAngle);
+            //
+            // But only where there is a fraction to save. IA-060 reached for
+            // AddReal unconditionally, so a plain -12 went out as the real
+            // "-12" - correct, and it round-trips, but longer than the integer
+            // operand and a less travelled path through other people's parsers
+            // for the commonest case there is (IV-005).
+            if (info.ItalicAngle == Math.Truncate(info.ItalicAngle)
+                && info.ItalicAngle is >= int.MinValue and <= int.MaxValue)
+            {
+                AddOperand(dict, (int)info.ItalicAngle);
+            }
+            else
+            {
+                AddReal(dict, info.ItalicAngle);
+            }
+
             dict.Add(12);
             dict.Add(OpItalicAngle);
         }

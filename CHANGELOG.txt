@@ -8,6 +8,7 @@ underneath. Old entries are never removed.
 Contents
 --------
 
+  v1.14 2026-11-28  The verification pass's five smaller findings
   v1.13 2026-11-28  The DOCX depth guard, moved in front of the SDK
   v1.12 2026-11-19  Inspection audit: crashes, silent data loss, guards
                     (second pass 2026-11-26: the rest of the report;
@@ -29,6 +30,135 @@ Contents
   v1.2  2026-11-08  Phase 2: fonts
   v1.1  2026-11-08  Phase 1: editor core
   v1.0  2026-11-08  Phase 0: skeleton and pipeline
+--------------------------------------------------------------------------------
+v1.14  -  2026-11-28  -  The verification pass's five smaller findings
+--------------------------------------------------------------------------------
+
+What
+  The five findings the independent verification pass left open after v1.13 took
+  its critical one, plus the informational note beside them. None could crash
+  anything; four of the five are a comment, a wording or an encoding that was
+  defensible but not the best available.
+
+  IV-002 - Limits.ReadAtMost's remark claimed the buffer was "sized from the cap
+  rather than grown by doubling, which is what made the old path peak at about
+  three times the payload". The code under that sentence allocated a growing
+  MemoryStream and called ToArray, so it peaked at about three times the payload:
+  the comment described the very cost it said had been removed. Rather than
+  correct the sentence, the method now does what the sentence promised, by the
+  one route that is actually cheaper - fixed chunks in a list, copied once into
+  an array of exactly the right size.
+
+    Measured, both paths over the same 32 MB arriving 8 KB at a time, which is
+    how a deflate stream delivers:
+
+      MemoryStream + ToArray   96.1 MB allocated   3.00x
+      chunks + one copy        64.1 MB allocated   2.00x
+
+    with identical bytes out. Sizing the buffer from the cap, which is what the
+    old comment claimed, would have been worse than either: the caps here run to
+    100 MB for a font and the usual read is a few kilobytes.
+
+  IV-003 - one refusal had four wordings in three units. DocumentTooDeepException
+  said "tables", both readers said "elements", the bridge said "content", and all
+  of them quoted the same 100. Each was accurate about its own counter and the
+  set was not, because the counters differ: a reader charges three levels for a
+  nested table - the table, its row, its cell - where the IR check charges one.
+  So a user who nested fifty tables was refused by a message naming a limit of a
+  hundred. There is now one wording, built in one place, in the unit they all
+  really count: "nests its content more than 100 levels deep". The XML pre-scan
+  keeps a message of its own because it counts something else against a different
+  cap, and says so.
+
+  IV-004 - SingleInstance.ReadBatch counted an over-long path as dropped and
+  discarded the sixty-fifth file in silence, because the loop stopped at the cap
+  through its own condition. That is the same silent discard IA-113 fixed, left
+  in the sibling case, and the Dropped field exists precisely to explain it: the
+  sending copy has already logged success and shut down, so the receiving window
+  is the only place that can say why a file did not open. Files past the cap are
+  now counted and logged once. Counting what is refused means reading past the
+  cap, so the read has a bound of its own now - 4,096 lines, far above any real
+  delivery and still finite.
+
+  IV-005 - CffWriter wrote every italic angle as a CFF real, so a plain -12 went
+  out as the real "-12". Correct, and it round-trips, but longer than the integer
+  operand and a less travelled path through other people's parsers for the
+  commonest case there is. IA-060 needed AddReal only where there is a fraction
+  to save; now that is where it is used. A non-finite angle writes no operator at
+  all rather than nibbles spelling "NaN", which was not in the report: the angle
+  arrives from a parsed font, and that one is a file this program signs its name
+  to.
+
+  IV-006 - no test in the repository executed CffWriter's ItalicAngle branch. The
+  only fonts the suite can count on having are upright, so the condition was
+  never true while the suite ran and IA-060 changed the bytes of every converted
+  italic font with nothing watching. Nine tests now read the operand back out of
+  the Top DICT with a decoder written separately from the writer, which is the
+  point: round-tripping through one's own encoder proves agreement with oneself.
+  -9.5, 15.25 and -0.75 come back as reals and exact; -12, -15 and 10 as
+  integers; 0 and NaN and infinity write no operator.
+
+  IV-007, which the verification pass had filed as informational and had half
+  wrong - FormatRegistry's deviation from the blueprint's Lazy<IFormatHandler>
+  was written down, at length, on the table itself under IA-114. What was not,
+  was the class remark three screens above it, which still said each handler is
+  created through Lazy. A reader had no way to tell which sentence was current.
+  The remark now states the deviation and why the deferral the blueprint asked
+  for is intact.
+
+Why
+  Because a comment that is wrong is worse than no comment: the next reader
+  believes it. IV-002 is the clearest case - someone had already measured the
+  3x peak, written down that it was gone, and left it there, so the next person
+  to look for that cost would have crossed it off the list. IV-003 is the same
+  fault in what a user reads rather than what a maintainer reads.
+
+  And IV-006 is the pattern v1.13 was about. A guard with no test is a claim; so
+  is an encoder with no test. The DOCX depth guard and the CFF italic angle were
+  both correct-looking code, both changed by an audit, and both unexecuted by
+  anything in the repository. One of them was wrong.
+
+How
+  Limits.ReadAtMost keeps a List of fixed 81,920-byte chunks and copies once into
+  a byte[total]. Each chunk is filled before another is taken, because a deflate
+  stream hands back what it has rather than what was asked for, and reading once
+  per chunk would spend an 80 KB allocation on a handful of bytes.
+
+  DocumentTooDeepException gained two static factories - Nesting(what, verb) and
+  Markup(what) - over one private message builder, and the five throw sites call
+  them. The parameterless constructor goes through the same builder, so there is
+  no way to add a sixth wording without noticing.
+
+  CffWriter chooses the integer operand when the angle has no fraction and fits
+  an int, and AddReal otherwise, behind a double.IsFinite check.
+
+  tests/.../CffItalicAngleTests.cs is the nine new tests and the independent Top
+  DICT decoder. 1,183 pass in Debug and Release with no warnings, 600 Core and
+  583 App; 588 Core without the font fixtures, re-measured - the twelve
+  fixture-dependent theory cases, unchanged again.
+
+  The gate, on this PC, two readings rather than one because the first looked
+  worse than it was: warm startup median 780 ms, spread 722 to 795, then 744 ms,
+  spread 738 to 750. Against v1.13's 749 ms, spread 721 to 791, and a 1.0 s
+  budget. The honest reading is that nothing moved: no part of this change is on
+  the startup path - ReadAtMost is reached by opening a file, ReadBatch by a
+  second copy starting, CffWriter by converting a font - and the spread of one
+  run set covers the difference between the sets. Idle working set 165.5 MB,
+  private bytes 90.3 MB. exe 170.5 MB, zip 69.4 MB
+  (C9EE197978E34752568809D48B1AF1C07363B7610AF268BD374FD4FBFC9021BF), source zip
+  0.87 MB (AAC92D300881407446DCBF3FE670AA6C175AA25BD05A3D0BE71FD5A21C49835F).
+
+  Worth recording, because it was noticed by accident and affects how every hash
+  in this file should be read: the two builds above came from identical source
+  and produced different zips. The first gave
+  DFFADFD2E27F9F24BF7867FFE0BA298401D92CCF7ECDB7B18C46178C4B865DEA for the
+  windows-x64 zip and 6C84EF48D2F7B3066B60FB2E62EB179FAE99400722884896114F92149-
+  BA5C2C3 for the source zip. So a SHA-256 here identifies the one archive that
+  was built and attached to a release, and cannot be reproduced from the source
+  by anyone, including a second build on this machine a minute later. Filed as
+  IV-008; not fixed, because nothing here claims the builds are reproducible and
+  making them so is a piece of work in its own right.
+
 --------------------------------------------------------------------------------
 v1.13  -  2026-11-28  -  The DOCX depth guard, moved in front of the SDK
 --------------------------------------------------------------------------------

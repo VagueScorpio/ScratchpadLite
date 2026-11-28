@@ -255,9 +255,7 @@ internal static class OdtReader
     {
         if (depth > Limits.MaxBlockDepth)
         {
-            throw new DocumentTooDeepException(
-                $"This .odt nests its elements more than {Limits.MaxBlockDepth} deep, "
-                + "which is past what can be opened safely.");
+            throw DocumentTooDeepException.Nesting("This .odt", "opened");
         }
     }
 

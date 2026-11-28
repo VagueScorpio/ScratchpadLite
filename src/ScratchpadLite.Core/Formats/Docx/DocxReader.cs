@@ -320,9 +320,7 @@ internal static class DocxReader
     {
         if (depth > Limits.MaxBlockDepth)
         {
-            throw new DocumentTooDeepException(
-                $"This .docx nests its elements more than {Limits.MaxBlockDepth} deep, "
-                + "which is past what can be opened safely.");
+            throw DocumentTooDeepException.Nesting("This .docx", "opened");
         }
     }
 

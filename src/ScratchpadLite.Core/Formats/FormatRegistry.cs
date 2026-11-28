@@ -7,15 +7,25 @@ namespace ScratchpadLite.Core.Formats;
 /// from (Section 7.1).
 /// </summary>
 /// <remarks>
-/// Speed rule (Section 2.1): names and extensions live in a static table and
-/// each handler is created through <see cref="Lazy{T}"/>, so building a dialog
-/// filter loads no format package. Nothing here may touch a format library type,
-/// or .NET loads that assembly at startup.
+/// Speed rule (Section 2.1): names and extensions live in a static table and no
+/// handler is created until one is asked for, so building a dialog filter loads
+/// no format package. Nothing here may touch a format library type, or .NET
+/// loads that assembly at startup.
 /// <para>
 /// That is not a style preference, it is the difference between an Open dialog
 /// that appears at once and one that stalls while the Open XML SDK is loaded
 /// and JIT-compiled. The rule is enforced by a test which opens the dialog
 /// filter and then checks the loaded assemblies.
+/// </para>
+/// <para>
+/// A deliberate deviation from the blueprint, which names
+/// <see cref="Lazy{T}"/>: the table holds a <see cref="Func{T}"/> instead, for
+/// the reason set out on <c>Entry</c> below - a Lazy handed every caller the
+/// same mutable handler. The deferral the blueprint asked for is what matters
+/// and it is intact; this paragraph is here because this remark used to say
+/// "created through Lazy" while the code three screens down said, at length,
+/// that it must not be, and a reader had no way to know which was current
+/// (<c>IV-007</c>).
 /// </para>
 /// </remarks>
 public static class FormatRegistry

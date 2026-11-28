@@ -3091,7 +3091,32 @@ files above now refuse and log. `tests/ScratchpadLite.Core.Tests/DocxDepthTests.
 tests, including the 5,000 and 20,000 cases; there had been no test for the DOCX depth guard at all,
 which is how the gap survived three passes.
 
-### Still open after the fourth pass — 5 entries
+### Still open after the fourth pass — 5 entries, all closed in v1.14
+
+**v1.14 fixed all five, and the informational note.** The table below is as the verification pass
+wrote it; what was done with each is in `CHANGELOG.txt` under v1.14, and summarised here:
+
+| ID | Outcome |
+|---|---|
+| `IV-002` | Closed. The method now does what its remark claimed instead of the remark being corrected: fixed chunks copied once into an exactly sized array. Measured over the same 32 MB arriving 8 KB at a time — 96.1 MB allocated before, 64.1 MB after, 3.00× against 2.00×, identical bytes out. |
+| `IV-003` | Closed. One wording from one builder, in the unit all four call sites really count: "nests its content more than 100 levels deep". `DocumentTooDeepException.Nesting` and `.Markup` are the only two ways to phrase it now. |
+| `IV-004` | Closed. Files past the 64 cap are counted in `Dropped` and logged once. The read gained a bound of its own (4,096 lines), since counting what is refused means reading past the cap. |
+| `IV-005` | Closed. The integer operand for a whole angle, `AddReal` only where there is a fraction. A non-finite angle now writes no operator at all — not in the report, found while fixing it. |
+| `IV-006` | Closed as far as a test can reach: nine tests read the operand back out of the Top DICT with a decoder written separately from the writer. **DirectWrite's acceptance of a real operand is still unverified** and still needs a person with an italic Type 1 font — though `IV-005` narrows what has to be accepted, since whole degrees now take the ordinary integer form. |
+| `IV-007` | Closed, and the finding was half wrong: the deviation from the blueprint's `Lazy<IFormatHandler>` *was* written down, on the table itself under `IA-114`. What was not was the class remark three screens above, which still said handlers are created through `Lazy`. That remark now states the deviation. |
+
+### IV-008 — INFORMATIONAL — two builds of identical source give different archives
+
+Noticed by accident while taking v1.14's gate numbers twice. The same commit, built twice a minute
+apart on the same machine, produced `DFFADFD2…D2DEA` and `C9EE1979…9021BF` for the windows-x64 zip,
+and `6C84EF48…A5C2C3` and `AAC92D30…C49835F` for the source zip. So a SHA-256 in `CHANGELOG.txt`
+identifies the one archive that was built and attached to a release — which is what `CLAUDE.md`
+already says about v1.10's assets — and not the source it came from. Nobody, including a second
+build here, can reproduce it. Not fixed: nothing in the project claims the builds are reproducible,
+and making them so (deterministic archive timestamps, a fixed `FILES.txt` order, whatever the
+single-file bundler stamps in) is a piece of work of its own rather than a defect in this one.
+
+### The five as the verification pass filed them
 
 | ID | Severity | Finding | Why it is left |
 |---|---|---|---|
@@ -3105,6 +3130,13 @@ One informational note, not a defect: `FormatRegistry` uses `Func<IFormatHandler
 Section 2.1 names `Lazy<IFormatHandler>`. The intent is preserved — `Lookup` is called only from
 `DocumentIo`'s open and save paths, and the dialog filters read metadata without constructing a
 handler — but the deviation is not written down anywhere, which this project's own rule asks for.
+
+> **Correction, from fixing it (`IV-007`).** The last clause is wrong: the deviation is written down,
+> in a long remark on `Entry` recording why `IA-114` replaced the `Lazy` — a `Lazy` handed every
+> caller the same mutable handler. What was wrong was the *class* remark three screens above it,
+> which still said each handler is created through `Lazy<T>`. The finding was a contradiction between
+> two comments, not a missing one, and a reviewer who read the file from the top took the first
+> sentence at its word. That is the same mistake as `IV-002`, in the same file-reading direction.
 
 Two suspicions were **disproved** rather than filed: `Type2Writer.AddInteger`'s range check is
 unreachable, because its one caller checks first, and `DocumentIo.cs:177` does use the handler it
