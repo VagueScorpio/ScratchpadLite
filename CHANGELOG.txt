@@ -8,6 +8,7 @@ underneath. Old entries are never removed.
 Contents
 --------
 
+  v1.13 2026-11-28  The DOCX depth guard, moved in front of the SDK
   v1.12 2026-11-19  Inspection audit: crashes, silent data loss, guards
                     (second pass 2026-11-26: the rest of the report;
                      third pass 2026-11-27: the last 21, and two it had missed)
@@ -28,6 +29,118 @@ Contents
   v1.2  2026-11-08  Phase 2: fonts
   v1.1  2026-11-08  Phase 1: editor core
   v1.0  2026-11-08  Phase 0: skeleton and pipeline
+--------------------------------------------------------------------------------
+v1.13  -  2026-11-28  -  The DOCX depth guard, moved in front of the SDK
+--------------------------------------------------------------------------------
+
+What
+  An independent verification pass over the finished v1.12 - a reviewer given
+  the app and the source and told to find out whether it works rather than
+  whether it looks right - found that a 4.3 KB .docx still killed the released
+  .exe outright.
+
+  Measured against dist/ScratchpadLite/ScratchpadLite.exe, one nested table per
+  level in word/document.xml:
+
+      1,400 levels   3,451 bytes   refused, logged, app alive
+      2,500 levels   3,725 bytes   refused, logged, app alive
+      3,500 levels   3,970 bytes   refused, logged, app alive
+      5,000 levels   4,343 bytes   PROCESS DEAD, exit -1073741571, no log line
+     20,000 levels   8,056 bytes   PROCESS DEAD, same
+     60,000 levels  17,960 bytes   PROCESS DEAD, same
+
+  -1073741571 is 0xC00000FD, STATUS_STACK_OVERFLOW. Nothing was written to the
+  log in any of the three deaths, because a StackOverflowException cannot be
+  caught in .NET: the crash handler never ran, the recovery snapshot never ran,
+  and every other tab's unsaved work went with it. The file arrives past
+  Limits.CheckZip honestly - 57,607 bytes of XML in 562 compressed, a ratio of
+  102 against a cap of 200 - because it is not a zip bomb. It is a small, valid
+  Word document.
+
+  All six now refuse and log:
+
+      This .docx nests its markup more than 316 elements deep, which is past
+      what can be opened safely.
+
+Why
+  v1.12's third pass added DocxReader.CheckNesting and verified it, and it does
+  bound the reader's own recursion. What nobody checked was what runs before it.
+  DocumentFormat.OpenXml builds the entire document DOM by recursive descent
+  inside MainDocumentPart.get_Document(), so the guard never got a turn - the
+  stack was already gone by the time a line of this program's code looked at
+  the document. The captured frames alternate
+  OpenXmlCompositeElement.Populate and OpenXmlElement.Load, one pair per
+  element, reached from get_Document() called by DocxReader.Read.
+
+  This is the third time the same mistake has been found in a different layer:
+  IA-002 was a guard at the IR boundary that could not protect the readers
+  upstream of it, IA-192 was the WPF bridge with no guard at all, and this is a
+  guard downstream of a recursion in a library. The lesson all three times is
+  that a depth guard has to stand where the recursion is. The two earlier ones
+  were in code this project owns and could count as it went; this one is not,
+  so the only place left to stand is in front of it, on the bytes.
+
+  It is worth being plain about why the audit missed it. There was no test for
+  the DOCX depth guard at all - the ODT equivalent had one at 20,000 levels, and
+  the DOCX side had the guard, the comment explaining the guard, and nothing
+  that ran it. The fix therefore includes the test that would have caught it,
+  at the sizes measured above.
+
+How
+  Limits.MaxXmlDepth, derived rather than chosen: (MaxBlockDepth * 3) + 16, so
+  316 today and still one depth limit. The factor is the worst ratio of XML
+  elements to counted block levels in either reader - three elements, table,
+  row and cell, per two levels of nested table, and two, sdt and sdtContent,
+  per one level of content control - so no document the block limit accepts can
+  reach it. That is asserted by a test rather than by this paragraph: it walks
+  nesting up until the reader refuses and checks the refusal is in the reader's
+  words, not the scan's. A user who nests tables too deeply still gets the
+  message about nesting, as before; the markup message is for files nobody
+  writes by hand.
+
+  Limits.CheckXmlDepth streams a part through XmlReader - iterative, so it
+  cannot die on what it is checking - and refuses past MaxXmlDepth.
+  MaxCharactersInDocument is set from MaxUncompressedBytes, because a forged
+  entry length makes CheckZip's arithmetic pass and the scan needs its own stop
+  rather than trusting the archive. XmlException is swallowed deliberately: a
+  truncated or malformed part is the commonest damage there is and the parser
+  that actually reads it reports it in its own words, so the scan does not take
+  that message over. Depth is still caught, because the refusal fires at the
+  byte where the nesting goes too far, which in one pass over one part is
+  always before any later parse error in it. There is a test for that too.
+
+  DocxReader.CheckPartDepth runs it over every .xml and .rels entry inside the
+  ZipArchive it already opens for CheckZip, before WordprocessingDocument.Open.
+  Every part, not just word/document.xml: styles, numbering and the font table
+  are parsed by the same SDK the same way, and the package's own relationship
+  parts are read before any of them.
+
+  What it costs, measured on a 5,000-paragraph document (839,228 bytes of
+  document.xml, median of five after a warm-up): the scan of every XML part
+  11.6 ms, the whole read 141.6 ms including it - 8.2% of an open. Nothing is
+  added to the startup path.
+
+  Also: DocxReader.CheckNesting's remark no longer reads as though it covers
+  the whole reader, and says what does.
+
+  1,174 tests pass in Debug and Release, 591 Core and 583 App, with no
+  warnings; 579 Core without the font fixtures, measured by moving the copy in
+  the test project's output away and running with --no-build - the twelve
+  fixture-dependent theory cases, unchanged. tests/.../DocxDepthTests.cs is the
+  eight new ones.
+
+  The gate, on this PC: warm startup median 749 ms over runs 2-5, spread 721 to
+  791 ms, against 747 ms before and the 1.0 s budget. That is inside the spread,
+  which is the honest reading: the scan is on the open path, not the startup
+  path, and a file given on the command line is opened after the first frame.
+  Idle working set 163.7 MB, private bytes 89.7 MB. exe 170.5 MB, zip 69.4 MB
+  (3C425C0A3E19EFAB6F4071E53E104B976CE6341418243019EFF401E62D74D2E1), source zip
+  0.86 MB (ADE0B7977CF7788BF8AFCA88DA807D793F27F8F5AB2AC3680D77E6FE96381846).
+
+  The verification pass left five smaller findings unfixed, written up in
+  audit/AUDIT_REPORT_v1.0.md under the fourth pass. None of them can crash
+  anything.
+
 --------------------------------------------------------------------------------
 v1.12  -  2026-11-19  -  Inspection audit: crashes, silent data loss, guards
 --------------------------------------------------------------------------------

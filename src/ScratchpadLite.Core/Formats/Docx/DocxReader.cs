@@ -57,6 +57,7 @@ internal static class DocxReader
             using (var archive = new ZipArchive(input, ZipArchiveMode.Read, leaveOpen: true))
             {
                 Limits.CheckZip(archive);
+                CheckPartDepth(archive);
             }
 
             input.Position = start;
@@ -93,6 +94,45 @@ internal static class DocxReader
         {
             EmbeddedFonts = ReadEmbeddedFonts(main, warnings),
         };
+    }
+
+    /// <summary>
+    /// Bounds the XML depth of every part before the SDK parses any of them.
+    /// </summary>
+    /// <remarks>
+    /// <para><see cref="CheckNesting"/> below bounds this reader's own
+    /// recursion, and could not bound the SDK's: <c>main.Document</c> builds
+    /// the entire DOM by recursive descent before a single line of this
+    /// program's code looks at the document, and a 4.3 KB file of 5,000 nested
+    /// tables killed the released .exe there with STATUS_STACK_OVERFLOW,
+    /// uncatchably and with nothing written to the log. It arrived past
+    /// <see cref="Limits.CheckZip"/> honestly - 57,607 bytes of XML in 562
+    /// compressed, a ratio of 102 against a cap of 200 - because it is not a
+    /// zip bomb. This is the third time the same mistake has been found in a
+    /// different layer (<c>IA-002</c>, <c>IA-192</c>), and the lesson both
+    /// times was that the guard has to stand where the recursion is, not
+    /// downstream of it.</para>
+    ///
+    /// <para>Every XML part is scanned, not just <c>word/document.xml</c>: the
+    /// styles, numbering and font table are parsed by the same SDK the same
+    /// way, and the package's own relationship parts are read before any of
+    /// them. The cost is one streaming pass over bytes the SDK is about to
+    /// parse properly anyway.</para>
+    /// </remarks>
+    private static void CheckPartDepth(ZipArchive archive)
+    {
+        foreach (var entry in archive.Entries)
+        {
+            if (!entry.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
+                && !entry.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            using var part = entry.Open();
+
+            Limits.CheckXmlDepth(part, "This .docx");
+        }
     }
 
     /// <summary>
@@ -268,6 +308,13 @@ internal static class DocxReader
     /// recovery snapshot never run. The same gap, and the same fix, as
     /// <c>OdtReader.CheckNesting</c>; the limit is shared so the two readers
     /// and the IR check cannot disagree about one document.
+    /// <para>
+    /// This guards the walk below and nothing above it. The SDK's own recursive
+    /// DOM build runs first and dies first, which is what
+    /// <see cref="CheckPartDepth"/> is for; an independent verification found
+    /// that gap after this method was written, so do not read this as covering
+    /// the whole reader.
+    /// </para>
     /// </remarks>
     private static void CheckNesting(int depth)
     {

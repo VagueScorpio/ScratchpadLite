@@ -3052,3 +3052,82 @@ The three Fix Logs above record what was done with every one of the 237: each ha
 named outcome. The eleven entries under "Still open after the third pass" are the ones whose
 outcome is not "closed", and they are enumerated there so the figure can be checked rather than
 believed.*
+
+---
+
+## Fourth pass — an independent verification of the finished work (2026-11-28)
+
+Not a pass over this report. A separate exercise: the app and the source handed to a reviewer whose
+question was whether the program *works*, not whether the code looks right, with instructions to
+execute rather than describe and to treat the existing suite as evidence rather than proof. It found
+one defect that stops a release, and five smaller things. v1.13 fixes the first.
+
+### IV-001 — CRITICAL — a 4.3 KB `.docx` kills the released `.exe`
+
+**Confirmed and reproduced**, against `dist/ScratchpadLite/ScratchpadLite.exe`, one nested table per
+level in `word/document.xml`:
+
+| Levels | Size | Result |
+|---|---|---|
+| 1,400 | 3,451 B | refused — `DocumentTooDeepException`, logged, app alive |
+| 2,500 | 3,725 B | refused, logged, app alive |
+| 3,500 | 3,970 B | refused, logged, app alive |
+| 5,000 | 4,343 B | **process dead**, exit `-1073741571` = `0xC00000FD`, **no log line** |
+| 20,000 | 8,056 B | process dead, same |
+| 60,000 | 17,960 B | process dead, same |
+
+The frames captured from a harness at 5,000 alternate `OpenXmlCompositeElement.Populate` and
+`OpenXmlElement.Load`, one pair per element, reached from `MainDocumentPart.get_Document()` called by
+`DocxReader.Read`. So `DocxReader.CheckNesting` — added and verified in the third pass — sits
+downstream of the recursion that kills the process, and never runs. `Limits.CheckZip` accepts the
+file honestly: 57,607 B of XML in 562 compressed, a ratio of 102 against a cap of 200. It is not a
+zip bomb; it is a small valid Word document.
+
+This is the third appearance of `IA-002`'s mistake, in the one shape neither earlier instance
+covered: the recursion belongs to a library. Fixed in v1.13 by `Limits.CheckXmlDepth`, a streaming
+`XmlReader` pass run by `DocxReader.CheckPartDepth` over every part before the SDK opens the package,
+bounded by `Limits.MaxXmlDepth` — derived from `MaxBlockDepth`, so it is still one limit. All six
+files above now refuse and log. `tests/ScratchpadLite.Core.Tests/DocxDepthTests.cs` holds the eight
+tests, including the 5,000 and 20,000 cases; there had been no test for the DOCX depth guard at all,
+which is how the gap survived three passes.
+
+### Still open after the fourth pass — 5 entries
+
+| ID | Severity | Finding | Why it is left |
+|---|---|---|---|
+| `IV-002` | Medium | `Limits.ReadAtMost`'s remark claims the buffer is "sized from the cap rather than grown by doubling". The code is `new MemoryStream()` plus `ToArray()` — grown by doubling, then copied, peaking at about three times the payload, which is exactly what the remark says was removed. | Confirmed by reading, not reproduced under memory pressure. Either pre-size the buffer or correct the remark; the second is honest and free. |
+| `IV-003` | Medium | The depth limit is reported in three units with one number — "tables" from `DocumentTooDeepException`'s parameterless constructor, "elements" from both readers, "content" from the bridge. Each is locally accurate for its own call site, but 50 nested tables is refused by a message naming 100. | A user-visible inconsistency with no failure behind it. v1.13 adds a fourth wording, "markup", for the pre-scan, and it is accurate for what that counts. |
+| `IV-004` | Low | `SingleInstance.ReadBatch` counts over-long paths as `Dropped` but discards files past the 64 cap silently, because the loop condition simply stops. The same defect `IA-113` fixed, left in the sibling case. | Confirmed by reading. Nobody drops 65 files on the icon, and nothing is lost but a message. |
+| `IV-005` | Low | `CffWriter` writes whole-number italic angles as CFF reals — `-12` as the real `"-12"` — where an integer operand is shorter and more conservatively parsed. | Verified correct: the encoding round-trips exactly for −9.5, −12 and 15.25, and 0 writes no operator. Prefer `AddReal` only when there is a fraction. |
+| `IV-006` | Low | No test in the repository executes `CffWriter`'s `ItalicAngle != 0` branch — the only test font has angle 0 — so a change to shipped font bytes has no coverage. **And DirectWrite's acceptance of a real operand there is unverified**, which only a person with an italic Type 1 font can settle. | Needs a person, and `RELEASE_ACCEPTANCE.md` has no step for it: its script is ordered around the fonts that are actually bundled, and none of them is an italic Type 1. Recorded here rather than bolted onto that sitting. |
+
+One informational note, not a defect: `FormatRegistry` uses `Func<IFormatHandler>` where Blueprint
+Section 2.1 names `Lazy<IFormatHandler>`. The intent is preserved — `Lookup` is called only from
+`DocumentIo`'s open and save paths, and the dialog filters read metadata without constructing a
+handler — but the deviation is not written down anywhere, which this project's own rule asks for.
+
+Two suspicions were **disproved** rather than filed: `Type2Writer.AddInteger`'s range check is
+unreachable, because its one caller checks first, and `DocumentIo.cs:177` does use the handler it
+looks up two lines later.
+
+### What the fourth pass confirmed works
+
+Clean Debug and Release builds with no warnings; the whole suite green in both; 18 independent
+bold/italic checks across all twelve combinations in DOCX and ODT plus Markdown; ODT safe to 20,000
+nested tables and RTF to 20,000 nested groups; the CFF real encoding exact; R1's self-contained
+single-file `win-x64` publish; R3's `data/` created beside the `.exe`; Section 0's `fonts/` never
+written, by mtime, after five runs; all seven packages listed in `THIRD_PARTY_LICENSES.txt`; no
+absolute paths in shipped source.
+
+What it could not verify stays unverified: all GUI interaction, `IA-232`'s drag-reorder and
+`IA-088`'s dialog fit among it, DirectWrite's reading of the italic angle, the FAT32 `File.Replace`
+fallback, and multi-monitor placement. All of them need a person, which is what
+`RELEASE_ACCEPTANCE.md` is for — though only some have a step in it, as `IV-006` notes.
+
+### The lesson worth keeping
+
+Three passes of a careful audit, each measuring rather than assuming, left a four-kilobyte file that
+ends the process. It survived because the guard for it existed, was correct, was commented, and was
+never run by anything. The ODT equivalent had a test at 20,000 levels; the DOCX side had the guard
+and no test. A guard with no test is a claim, and this report's own history is now three instances
+deep in what happens to claims.

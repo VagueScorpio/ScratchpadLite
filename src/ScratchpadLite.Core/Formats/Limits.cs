@@ -53,6 +53,33 @@ public static class Limits
     public const int MaxBlockDepth = 100;
 
     /// <summary>
+    /// How deeply the XML inside a document may nest, as a bound on parsers
+    /// this program does not own.
+    /// </summary>
+    /// <remarks>
+    /// Derived from <see cref="MaxBlockDepth"/> rather than chosen, so there is
+    /// still one depth limit and this one moves with it. It is not a second
+    /// content rule: <see cref="MaxBlockDepth"/> decides what a document may
+    /// contain, and the message a user sees for an ordinarily too-deep file
+    /// still comes from the reader that counts blocks. This is the bound that
+    /// keeps a recursive-descent XML parser off the cliff before that reader
+    /// gets to speak - which the DOCX reader needs, because the Open XML SDK
+    /// builds the whole DOM by recursion inside
+    /// <c>MainDocumentPart.get_Document()</c>, upstream of every guard this
+    /// program has. Measured: a 4.3 KB .docx of 5,000 nested tables killed the
+    /// released .exe with STATUS_STACK_OVERFLOW and wrote nothing to the log,
+    /// because a StackOverflowException cannot be caught.
+    /// <para>
+    /// The factor is the worst ratio of XML elements to counted block levels in
+    /// either reader: three elements - table, row, cell - per two levels for a
+    /// nested table, and two - sdt, sdtContent - per one level for a content
+    /// control. So no document the block limit accepts can reach this, and the
+    /// remainder covers the paragraph, run and text elements at the bottom.
+    /// </para>
+    /// </remarks>
+    public const int MaxXmlDepth = (MaxBlockDepth * 3) + 16;
+
+    /// <summary>
     /// How many rows or columns one cell may span.
     /// </summary>
     /// <remarks>
@@ -275,6 +302,55 @@ public static class Limits
             || name.Split('/', '\\').Contains(".."))
         {
             throw new UnsafeEntryNameException($"'{name}' is not a safe entry name");
+        }
+    }
+
+    /// <summary>
+    /// Streams one XML part and refuses it when elements nest past
+    /// <see cref="MaxXmlDepth"/>, without building anything.
+    /// </summary>
+    /// <remarks>
+    /// For a parser that cannot be asked to stop. Every other depth guard in
+    /// this program sits in code it owns and can therefore count as it goes;
+    /// the Open XML SDK does not offer that, so the only place left to stand is
+    /// in front of it, on the bytes. <see cref="XmlReader"/> is iterative, so
+    /// this walk cannot die on what it is checking.
+    /// <para>
+    /// A malformed part is not this method's business: the parser that actually
+    /// reads it says so in its own words, and if this threw first the message a
+    /// user saw would depend on which guard happened to notice. Depth is still
+    /// caught, because the refusal fires at the byte where the nesting goes too
+    /// far, which in one pass over one part is always before any later parse
+    /// error in it.
+    /// </para>
+    /// </remarks>
+    public static void CheckXmlDepth(Stream xml, string what)
+    {
+        ArgumentNullException.ThrowIfNull(xml);
+
+        var settings = SafeXml();
+
+        // A forged entry length makes CheckZip's arithmetic pass, so the scan
+        // needs its own stop rather than trusting the archive about how much
+        // there is to read.
+        settings.MaxCharactersInDocument = MaxUncompressedBytes;
+
+        using var reader = XmlReader.Create(xml, settings);
+
+        try
+        {
+            while (reader.Read())
+            {
+                if (reader.Depth > MaxXmlDepth)
+                {
+                    throw new DocumentTooDeepException(
+                        $"{what} nests its markup more than {MaxXmlDepth} elements deep, "
+                        + "which is past what can be opened safely.");
+                }
+            }
+        }
+        catch (XmlException)
+        {
         }
     }
 

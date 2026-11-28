@@ -57,6 +57,20 @@ ten phases; a session that finds one inconvenient has misread something.
   `FlowDocument` at all** — adding a 20,000-level table to one dies inside
   `BroadcastEventHelper.IsParentLoaded`, measured at 8,718 frames, before any
   of this program's own code runs.
+
+  A third instance turned up in v1.13, in the one shape the rule above does not
+  cover: a recursion in a library, upstream of every guard this project owns.
+  `DocumentFormat.OpenXml` builds the whole DOCX DOM recursively inside
+  `MainDocumentPart.get_Document()`, so `DocxReader.CheckNesting` never got a
+  turn and a 4.3 KB file of 5,000 nested tables killed the released `.exe` with
+  `STATUS_STACK_OVERFLOW` and no log line. **When the recursion is not yours,
+  stand in front of it, on the bytes** — `Limits.CheckXmlDepth`, run by
+  `DocxReader.CheckPartDepth` over every part before the SDK opens the package.
+  `Limits.MaxXmlDepth` is *derived* from `MaxBlockDepth`, not chosen, which is
+  how it stays one limit; the factor is the worst ratio of XML elements to
+  counted block levels in either reader, and a test asserts that a document the
+  block limit accepts is still refused in the reader's words rather than the
+  scan's. Do not replace it with a number.
 - **If the blueprint is wrong** for current .NET or package versions, say so
   and propose the alternative. Do not quietly work around it.
 
@@ -129,7 +143,7 @@ test-only packages grouped into separate pull requests.
 ## Building and testing
 
 ```powershell
-dotnet test ScratchpadLite.slnx        # 1166 locally: 583 Core + 583 App
+dotnet test ScratchpadLite.slnx        # 1174 locally: 591 Core + 583 App
 ./build/build.ps1                      # publish, measure startup, both zips
 ./build/build.ps1 -SkipTests           # publish only
 ```
@@ -145,13 +159,22 @@ there because one test forgot this.
 
 **Two different things both get called "stepping aside", and they are worth
 keeping apart.** Measured on 2026-11-19 by moving the fixture folder away, and
-re-measured the same way after the second audit pass (2026-11-26) and the third
-(2026-11-27). The re-measurement needs `--no-build`: `dotnet test` builds first,
-which copies the fixtures straight back and gives the same number either way.
+re-measured the same way after the second audit pass (2026-11-26), the third
+(2026-11-27) and v1.13 (2026-11-28).
+
+The folder to move is the **copy in the test project's output**, not the one in
+the repository: `FontFixtures.Dropped` reads
+`AppContext.BaseDirectory/Fixtures/Fonts`, so moving `tests/Fixtures/Fonts`
+changes nothing. Move
+`tests/ScratchpadLite.Core.Tests/bin/Release/net10.0/Fixtures/Fonts` and run
+with `--no-build`, or the build copies them straight back and gives the same
+number either way. (This paragraph is the correction: "moving the fixture folder
+away" with `--no-build` is a no-op, and a session that tries it will measure the
+higher number and conclude the twelve below are wrong.)
 
 - **Twelve `[Theory]` cases disappear** when the font fixtures are absent,
   because their data source yields nothing. These are the only ones that change
-  the total: **583 Core with fixtures, 571 without.** CI, which has no fixtures,
+  the total: **591 Core with fixtures, 579 without.** CI, which has no fixtures,
   sees the lower number.
 - **About twenty more test methods run and return early**, and still report as
   passed. They do not move the count at all, so no total will ever reveal them.
