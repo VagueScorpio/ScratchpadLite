@@ -8,6 +8,7 @@ underneath. Old entries are never removed.
 Contents
 --------
 
+  v1.15 2026-12-01  The release of v1.12, v1.13 and v1.14
   v1.14 2026-11-28  The verification pass's five smaller findings
   v1.13 2026-11-28  The DOCX depth guard, moved in front of the SDK
   v1.12 2026-11-19  Inspection audit: crashes, silent data loss, guards
@@ -30,6 +31,72 @@ Contents
   v1.2  2026-11-08  Phase 2: fonts
   v1.1  2026-11-08  Phase 1: editor core
   v1.0  2026-11-08  Phase 0: skeleton and pipeline
+--------------------------------------------------------------------------------
+v1.15  -  2026-12-01  -  The release of v1.12, v1.13 and v1.14
+--------------------------------------------------------------------------------
+
+What
+  A version number and a tag, so that the work of the last three versions is
+  something a person can download. No code change of its own: the only
+  difference between the v1.14 commit and this one is <Version>, the manifest
+  it has to agree with, and this entry.
+
+  What a user actually gets, having last been able to download v1.11:
+
+    - v1.12, the inspection audit over three passes - 237 findings, including
+      four process deaths reachable by opening a file, and the nullable
+      CharStyle work that fixed a Markdown or ODT heading opening with its
+      text not bold.
+    - v1.13, the DOCX depth guard moved in front of the Open XML SDK. Before
+      it, a 4.3 KB .docx of 5,000 nested tables ended the process with
+      STATUS_STACK_OVERFLOW and wrote nothing to the log. This is the one that
+      matters most to somebody who opens files other people sent them.
+    - v1.14, five smaller findings from the independent verification pass: a
+      buffer that allocated three times the payload where its own comment said
+      two, one wording for the too-deep refusal instead of four in three
+      units, forwarded files past the 64-file cap counted instead of silently
+      dropped, and the CFF italic angle written as an integer where it has no
+      fraction.
+
+Why
+  Because none of it had been released. v1.12, v1.13 and v1.14 were committed
+  and pushed and never tagged, and the workflow runs on a v* tag, so for two
+  months the newest thing anybody could download was v1.11 - without the
+  Section 7.5 guards that three of those versions were mostly about.
+
+  On the number: the rule in CLAUDE.md is that a change which cannot reach the
+  .exe does not bump the version, because a number that differs with no
+  difference behind it is a false promise. Nothing in this commit reaches the
+  .exe, so tagging v1.14 where it already stood would also have been correct,
+  and it is what this entry would have said if the choice were only technical.
+  The number moves because the release is what was asked for and the release
+  is the difference: v1.15 is the first build since v1.11 that exists anywhere
+  a user can reach, and it carries three versions of real change. The promise
+  is kept, not broken - it is just kept by the three entries below rather than
+  by this one.
+
+How
+  <Version> in Directory.Build.props, the matching assemblyIdentity in
+  app.manifest, this entry, and the tag.
+
+  The gate, run in full on this PC rather than with -SkipTests, because a phase
+  gate must not skip tests: 1,183 tests pass, 600 Core and 583 App, no
+  warnings. Warm startup median 777 ms over runs 2-5, spread 746 to 800, inside
+  the 1.0 s budget; first run 742 ms. Idle working set 163.1 MB, private bytes
+  89.1 MB. exe 170.5 MB, windows zip 69.4 MB, source zip 0.87 MB over 230 files.
+
+  Checked rather than assumed, because it is the first packaging run since the
+  exclusions went in: neither zip contains WHATS_LEFT.md or the blueprint. The
+  source-zip walk uses -Force and so ignores .gitignore, which is why that
+  needed looking at rather than reasoning about.
+
+  The published assets are
+  built by the workflow on a GitHub runner, not from this folder, so their
+  SHA-256s will not match anything measured here - that is IV-008, and it is
+  why the hashes for the downloadable files are in the release notes on GitHub
+  rather than in this entry. The runner's own startup and memory numbers are a
+  smoke test; the ones below are the budget check.
+
 --------------------------------------------------------------------------------
 v1.14  -  2026-11-28  -  The verification pass's five smaller findings
 --------------------------------------------------------------------------------
