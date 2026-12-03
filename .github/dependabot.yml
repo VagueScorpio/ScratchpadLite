@@ -79,3 +79,22 @@ updates:
       - dependency-name: System.IO.Packaging
         update-types:
           - version-update:semver-major
+
+      # Xunit.StaFact tracks the xunit MAJOR line, not its own feature set.
+      # 1.2.69 is the last release built against xunit v2, which is the line
+      # this solution is on; every release from 2.0.44 onward depends on
+      # xunit.v3.extensibility.core. So a major bump here is not a bump at all,
+      # it is an xunit v2 -> v3 migration of ScratchpadLite.App.Tests and the 76
+      # test methods that wear [StaFact] or [StaTheory].
+      #
+      # Dependabot cannot see that, and grouping made it worse: it proposed
+      # StaFact 4.0.24 in the same pull request that keeps xunit at 2.9.3
+      # (PR #5), so the two halves contradicted each other and the pull request
+      # could not be taken as a whole. Without this ignore, that same broken
+      # pull request comes back every month.
+      #
+      # The 1.x line still comes through, so a real StaFact fix is not blocked.
+      # Lift this as part of a deliberate xunit v3 migration, not before.
+      - dependency-name: Xunit.StaFact
+        update-types:
+          - version-update:semver-major

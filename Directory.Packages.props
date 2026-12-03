@@ -29,9 +29,30 @@
 
   <ItemGroup>
     <!-- Test-only. Never reaches the .exe. -->
-    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
-    <PackageVersion Include="xunit" Version="2.9.2" />
-    <PackageVersion Include="xunit.runner.visualstudio" Version="2.8.2" />
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageVersion Include="xunit" Version="2.9.3" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1" />
+
+    <!-- HELD AT 1.2.69 ON PURPOSE. This is the last Xunit.StaFact built against
+         xunit v2, which is the line this solution is on.
+
+         Every release from 2.0.44 onward depends on xunit.v3.extensibility.core
+         instead - checked against each nuspec on nuget.org, not the release
+         notes: 2.0.44 -> xunit.v3 1.0.0, 2.1.7 -> 2.0.0, 3.0.13 -> 3.0.0,
+         4.0.24 -> 4.0.0. StaFact's own v2 notes say it plainly, "Target xUnit
+         v3 for our v2 release".
+
+         So taking a newer StaFact is not a dependency bump: it is migrating
+         ScratchpadLite.App.Tests from xunit v2 to xunit v3, and 76 test methods
+         wear [StaFact] or [StaTheory]. Dependabot proposed exactly that in the
+         same pull request that keeps xunit on 2.9.3 (PR #5), which cannot work
+         - the two halves of that PR contradict each other. The three packages
+         above were taken from it; this one was not.
+
+         Dependabot is told to leave StaFact's major version alone in
+         .github/dependabot.yml so the same broken pull request does not come
+         back every month. Lift that ignore as part of an xunit v3 migration,
+         not before. -->
     <PackageVersion Include="Xunit.StaFact" Version="1.2.69" />
   </ItemGroup>
 
