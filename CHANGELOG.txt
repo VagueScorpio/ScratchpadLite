@@ -99,9 +99,18 @@ How
   loaded lazily through FormatRegistry should cost, and nothing loads Markdig
   until a .md file is opened.
 
-  The windows zip is 68.5 MB here against v1.16's 69.4 MB because this worktree
-  has no fonts/ bundle to ship, where the machine v1.16 was measured on had 12
-  font files in it. Same reason the workflow's own zip is smaller.
+  The windows zip is 68.5 MB here against v1.16's 69.4 MB, both measured on
+  this PC, and this worktree has no fonts/ bundle to ship where that
+  measurement had 12 font files in it.
+
+  That is as far as the fonts explain anything, and no further - which is worth
+  saying because the v1.16 entry below had to be corrected for going further.
+  The workflow's own windows zip is the biggest of the three, not the smallest:
+  71.1 MB at both v1.16 and v1.15, with no font bundle at all, the published
+  v1.16 asset being 74,541,692 bytes. So the runner's archive is about 1.7 MB
+  larger than this PC's while the fonts go the other way, and what separates
+  those two is the machines' compression rather than what is inside the zip.
+  Nothing here predicts what the tag build will produce.
 
   No hashes quoted. The builds are not reproducible (IV-008) and these zips are
   not the ones a user would download.
