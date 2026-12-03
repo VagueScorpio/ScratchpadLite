@@ -54,14 +54,28 @@ Why
   request body - which is written by a third party, and which here showed only
   1.6.0, 1.5.1 and 1.5.0 and so never mentioned the one part that matters.
 
-  Markdig crosses a major version. 1.0.0 was "Remove obsolete APIs" plus a
-  target-framework change: net9.0 dropped, net10.0 added, licence still
-  BSD-2-Clause. Nothing this project calls was removed - it uses
+  Markdig crosses a major version. 1.0.0's notes say "Remove obsolete APIs"
+  and nothing else; the target frameworks are read from 1.6.0's own nuspec
+  rather than from any release note - net10.0 present, net9.0 absent, net8.0,
+  netstandard2.1, netstandard2.0 and net462 beside them - so the end state is
+  checked while which release changed it is not. Licence still BSD-2-Clause,
+  from the same nuspec. Nothing this project calls was removed - it uses
   MarkdownPipelineBuilder, UseAdvancedExtensions, Markdown.Parse and the syntax
   tree types, and the one rename in the 1.x line, ParseSetexHeadings in 1.5.1,
-  is something it never calls. 1.3.0 fixed Markdig's own configurable nesting
-  depth limit, which sits upstream of Limits.CheckDepth at the IR boundary, so
-  that is a small gain and not a risk to the one-depth-limit rule.
+  which the notes do mark a breaking change, appears nowhere in this source.
+
+  1.3.0's note is a single line, "Fix configurable nesting depth limit (#892)",
+  and it gives neither the default nor the exception type. That is the part of
+  this bump that needed more than a green suite, because MarkdownReader catches
+  Markdig's ArgumentException and turns it into InvalidDataException, so the
+  guard rests on a behaviour the notes do not describe - and the test over it,
+  MarkdownTests.APathologicallyNestedFileIsRefusedCleanly, asserts only inside
+  "if (error is not null)", so it would have passed in silence had the throw
+  gone away. Measured instead: under 1.6.0 a 400-level nested list still
+  throws, and the reader still reports "this Markdown file nests lists or
+  quotations too deeply to open." All 50 MarkdownTests pass against 1.6.0.
+  Nothing about Limits.CheckDepth changed - Markdig's limit sits upstream of
+  the IR boundary, as it did before, and neither number was touched.
 
   System.IO.Packaging 10.0.15 is a servicing rev of the whole .NET 10.0.15
   band, 10 November 2026. It appears in that release's list of updated packages

@@ -38,13 +38,15 @@ Shipped in the application
              nothing loads Markdig until a .md file is actually opened. The
              test that asserts building a dialog filter loads no format
              assembly names Markdig as well as the Open XML SDK.
-    v1.17    0.42.0 to 1.6.0, which crosses a major version. 1.0.0 removed
-             obsolete APIs and changed targets - net9.0 out, net10.0 in - and
-             nothing this project calls went with them; the licence is
-             unchanged. Re-measured with System.IO.Packaging 10.0.15 in the
-             same build: the two together moved the .exe from 170.5 MB to
-             170.6 MB and warm startup from 763 ms to an 806 ms median, a
-             difference inside the spread of either measurement.
+    v1.17    0.42.0 to 1.6.0, which crosses a major version. 1.0.0's notes say
+             only "Remove obsolete APIs"; the targets are read from 1.6.0's own
+             nuspec, which has net10.0 and no net9.0, so the end state is
+             checked while which release changed it is not. Nothing this
+             project calls went with the removals, and the licence is still
+             BSD-2-Clause on that nuspec. Re-measured with System.IO.Packaging
+             10.0.15 in the same build: the two together moved the .exe from
+             170.5 MB to 170.6 MB and warm startup from 763 ms to an 806 ms
+             median, a difference inside the spread of either measurement.
 
   System.IO.Packaging                                 10.0.15
     License  MIT
