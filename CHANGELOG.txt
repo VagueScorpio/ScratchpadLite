@@ -143,6 +143,20 @@ How
   is the strongest thing a test can say here. It is not a person using the
   program, and a person using the program is what found this.
 
+  Done after the release, on the same day, and so no longer a limit. The built
+  .exe - FileVersion 1.16.0.0 from 93caadc, the dist\ScratchpadLite folder -
+  was launched, a line typed into the new document, Ctrl+Shift+S pressed, the
+  type left at Word Document (*.docx) and a name typed with no extension. It
+  saved: the dialog supplied the extension, the status bar said "Saved
+  handcheck.docx.", the format indicator went from TXT to WORD DOCUMENT, the
+  title lost its asterisk and no dialog complained. The file was then read off
+  disk by something other than this program - 3,176 bytes, a valid OPC package
+  of six parts, word/document.xml well-formed and holding the typed line.
+  Recorded in QA_CHECKLIST.md under "What was run here".
+
+  What that does not settle is check 10's other half: Word's own opinion. No
+  copy of Word has opened this file, and a validator is not Word.
+
 --------------------------------------------------------------------------------
 v1.15  -  2026-12-01  -  The release of v1.12, v1.13 and v1.14
 --------------------------------------------------------------------------------

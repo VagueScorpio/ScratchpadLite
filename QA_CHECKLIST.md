@@ -322,12 +322,18 @@ in the font picker, because it belongs to that document rather than to the PC.
 ## What was run here
 
 These were run against the published `dist\ScratchpadLite` folder on this PC.
-The commands are in the v1.9 entry of `CHANGELOG.txt`; what they produced is
-below.
+The commands for the four mechanical ones are in the v1.9 entry of
+`CHANGELOG.txt`; what they produced is below. The `.docx` row is later and
+different in kind — it was done by hand, in the window, at v1.16, and the date
+is on the row.
+
+None of these closes its check. Each is the part of one that a machine could
+do on the machine that built the program, which is the part that proves least.
 
 | Check | What was done | Result |
 | --- | --- | --- |
 | 1. No runtime on the `PATH` | Ran `ScratchpadLite.exe --measure-startup` with `DOTNET_ROOT` pointed at a folder that does not exist, `DOTNET_MULTILEVEL_LOOKUP=0`, and every `dotnet` entry stripped out of `PATH` | Launched and reached its first frame in **677 ms** |
+| 10. Save As `.docx`, by hand (2026-12-02, v1.16) | Launched `dist\ScratchpadLite\ScratchpadLite.exe` (FileVersion 1.16.0.0, built from `93caadc`), typed a line into the new document, pressed Ctrl+Shift+S, left the type at **Word Document (\*.docx)**, typed a name with **no extension** and clicked Save | **Saved.** The dialog supplied `.docx`, the status bar said `Saved handcheck.docx.`, the format indicator changed from `TXT` to `WORD DOCUMENT`, the title lost its asterisk, and no error appeared. On disk: 3,176 bytes, a valid OPC package of 6 parts, `word/document.xml` well-formed and holding the typed text |
 | 19. Hand-off to a running copy | Started the app, waited for it to be listening, then ran the `.exe` again with a file path | The second copy **exited on its own**, one process was left, and the first copy's log reads `opened handed-over.txt (Plain Text, 1 blocks, 0 warnings)` |
 | 20. Display scaling | Rendered the editor to a bitmap at 96 and 192 DPI and compared them | Text, pilcrows, space dots and the tab arrow are all **drawn at the higher resolution**, not scaled up from the lower one |
 | 22. Read-only program folder | Copied the folder, denied `FILE_WRITE_DATA` and `FILE_ADD_SUBDIRECTORY` on it with `icacls`, then ran the `.exe` | Ran in **686 ms**, created **nothing** beside the `.exe`, and put settings, styles, logs, the font cache and the recovery folder in `%LOCALAPPDATA%\ScratchpadLite` |
