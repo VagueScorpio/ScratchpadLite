@@ -158,6 +158,27 @@ dotnet test ScratchpadLite.slnx        # 1188 locally: 600 Core + 588 App
 `build.ps1` prints what every phase gate reports: test counts, warm startup
 median and spread, idle memory, `.exe` size, both zip sizes and their SHA-256s.
 
+**`FontRegistry` is process-wide, and it never forgets a folder font.**
+`CheckFolder` only ever registers; `FolderFamilies` is never pruned. So a
+font dropped into `fonts/` keeps resolving for the life of the process even
+after the file is deleted — measured, over a hundred `Reload()` calls — and
+in the suite that means `FontRegistryTests` leaves its dropped font registered
+for every test that runs after it. There is no cleanup to add; there is no API
+to call.
+
+A test must therefore not assume a family resolves to the system font, because
+another test may have claimed that name. Two did assume it, under a comment
+claiming the dropped file "cannot collide with an installed font" — but it is
+Windows' `arial.ttf` renamed, and renaming a file does not rename the font
+inside it. The two `EmbeddedFontTests` that care about what happens *outside*
+the owning document now use `UnclaimableFamily` and assert on the `#` that
+marks a file-loaded family. Note also that `Resolve` returns the **default**
+family for a name the PC does not have, not the name asked for.
+
+(The same sentence is a live question about the program, not only the tests:
+remove a font from `fonts/` while the app runs and it stays in the picker
+until restart. Nobody has asked for that to change.)
+
 **A `MemoryStream` round trip is not a test of saving.** It proves the writer
 and the reader agree with each other, which is the thing they are least likely
 to get wrong. It cannot prove the writer accepts the stream the *program*

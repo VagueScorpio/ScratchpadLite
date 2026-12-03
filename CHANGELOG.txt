@@ -8,6 +8,7 @@ underneath. Old entries are never removed.
 Contents
 --------
 
+  (n/a) 2026-12-02  Two font tests that decided each other's result
   v1.16 2026-12-02  Save As .docx never worked
   v1.15 2026-12-01  The release of v1.12, v1.13 and v1.14
   v1.14 2026-11-28  The verification pass's five smaller findings
@@ -32,6 +33,82 @@ Contents
   v1.2  2026-11-08  Phase 2: fonts
   v1.1  2026-11-08  Phase 1: editor core
   v1.0  2026-11-08  Phase 0: skeleton and pipeline
+--------------------------------------------------------------------------------
+(n/a)  -  2026-12-02  -  Two font tests that decided each other's result
+--------------------------------------------------------------------------------
+
+What
+  EmbeddedFontTests.AnotherDocumentDoesNotSeeIt and
+  .ClosingTheDocumentStopsItResolving no longer name "Arial". They embed
+  under "Sp Test Embedded Only", a family nothing can supply, and they assert
+  on the "#" that marks a family loaded from a file rather than on a
+  particular name.
+
+  No version bump: tests and comments only, nothing that reaches the .exe.
+  Precedent 1cf8a3d.
+
+Why
+  The two of them passed or failed on the order xunit happened to pick.
+
+  FontRegistryTests.AFontFolderFontBecomesUsableAndResolvesToItsCachedCopy
+  copies Windows' arial.ttf into the font folder as "sp-test-font.ttf", under
+  a comment reading "named so it cannot collide with an installed font". That
+  comment was wrong, and wrong in a way that is easy to agree with on sight:
+  renaming a file does not rename the font inside it. The folder scan reads
+  "Arial" out of its name table and registers it, so from that moment
+  Resolve("Arial") returns the folder copy. The other two tests assert that
+  "Arial" resolves to the system font once you step outside the document that
+  embedded it. Whichever class ran first decided.
+
+  Found by the session reviewing the Dependabot pull requests, which hit the
+  failing order, established that reverting every package left the same two
+  failures, and stopped rather than bury a judgement call inside a dependency
+  bump. That was the right call: it is a judgement call.
+
+  It is also why v1.17 has not been gated, and the reason this is fixed here
+  rather than there.
+
+  On this PC the order came out the other way, and the suite was green - at
+  v1.16, in the release build, and in every run quoted in the entries above.
+  A green run did not disprove the report; it just drew the other order.
+
+  The folder font is left to win. A font the user dropped in fonts/
+  outranking the system font of the same name is reasonable - arguably the
+  point of having a font folder - so the wrong assumption was the tests', not
+  the program's. The two of them are about an embedded font not escaping its
+  document, and a family name nobody else can claim tests that and nothing
+  else.
+
+How
+  Measured at every step rather than reasoned, because the first two things
+  this looked like, it was not.
+
+  1. A single test method doing FontRegistryTests' work and then
+     EmbeddedFontTests' assertion, so ordering stopped being a variable:
+     Resolve("Arial").Source went from "Arial" to
+     "./565de0...6.ttf#Arial". The leak is real.
+  2. The obvious fix - clean up after the dropped font - does not exist. The
+     registry has no operation that forgets a folder family: CheckFolder only
+     registers and FolderFamilies is never pruned. Deleting the file and
+     calling Reload a hundred times over ten seconds changed nothing.
+  3. The next idea was wrong too. Resolve of a family the PC does not have
+     returns the default family, Calibri, not the name asked for - so the
+     rewritten tests could not assert the name either. Hence "#", which the
+     code's own comment already names as the marker of a file-loaded family.
+  4. The rewrite was then checked against the failing order on purpose: a
+     test that registers the folder Arial first and only then runs the two
+     assertions. Owning document "./Sp-Test-Embedded-Only-Regular-ca01.ttf#Sp
+     Test Embedded Only"; other document, no document, and after
+     ForgetEmbedded, all "Calibri". Order no longer reaches them.
+
+  1,188 tests pass, 600 Core and 588 App, unchanged, no warnings. The two
+  classes together pass 12 of 12.
+
+  Worth knowing, and not fixed: point 2 is a statement about the program, not
+  only about a test. Take a font out of fonts/ while the app is running and
+  it stays in the picker and keeps resolving until the app is restarted.
+  Nobody has asked for that and it is not what this change is about.
+
 --------------------------------------------------------------------------------
 v1.16  -  2026-12-02  -  Save As .docx never worked
 --------------------------------------------------------------------------------

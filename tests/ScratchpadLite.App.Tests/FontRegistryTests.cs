@@ -100,8 +100,28 @@ public class FontRegistryTests
         AppPaths.Initialize();
         Directory.CreateDirectory(AppPaths.FontDir);
 
-        // Named so it cannot collide with an installed font: the point is that
-        // Resolve finds it in the folder, not on the PC.
+        // The file name is unique; the FAMILY is not, and the comment that
+        // used to sit here said otherwise. It claimed this "cannot collide
+        // with an installed font", but renaming a file does not rename the
+        // font inside it: this is Windows' own arial.ttf, the folder scan
+        // reads "Arial" out of its name table, and from here to the end of
+        // the process Resolve("Arial") returns this copy instead of the one
+        // on the PC.
+        //
+        // That is left standing, for two reasons. It is arguably right - a
+        // font the user put in the font folder outranking the system font of
+        // the same name is close to the point of having a font folder - and
+        // it cannot be undone anyway: the registry has no operation that
+        // forgets a folder family. CheckFolder only ever registers, and
+        // FolderFamilies is never pruned, so deleting the file below and
+        // reloading changes nothing. Measured over a hundred reloads.
+        //
+        // What it must not do is decide another test's result. It did:
+        // EmbeddedFontTests.AnotherDocumentDoesNotSeeIt and
+        // .ClosingTheDocumentStopsItResolving asserted that "Arial" resolves
+        // to the system font outside the document that embedded it, so
+        // whichever class xunit ran first won. They no longer name a family
+        // anything else can claim; see the remark on UnclaimableFamily there.
         var dropped = Path.Combine(AppPaths.FontDir, "sp-test-font.ttf");
         File.Copy(source!, dropped, overwrite: true);
 
