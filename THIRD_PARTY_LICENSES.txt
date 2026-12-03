@@ -43,7 +43,7 @@ Shipped in the application
              nothing this project calls went with them; the licence is
              unchanged. Re-measured with System.IO.Packaging 10.0.15 in the
              same build: the two together moved the .exe from 170.5 MB to
-             170.6 MB and warm startup from 763 ms to a 797 ms median, a
+             170.6 MB and warm startup from 763 ms to an 806 ms median, a
              difference inside the spread of either measurement.
 
   System.IO.Packaging                                 10.0.15
