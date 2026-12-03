@@ -137,6 +137,27 @@ How
   No hashes quoted. The builds are not reproducible (IV-008) and these zips are
   not the ones a user would download.
 
+  Released 2026-12-03, and these are the zips a user downloads, so their
+  hashes are quoted - of this build, not of any other. Workflow run
+  47154606211 from the v1.17 tag:
+
+    5DC35324F812D3F5E5643D55B6CFB4B53CB48BABC4597B8159C0DB38ECE04D48
+      ScratchpadLite-v1.17-windows-x64.zip, 74,597,277 bytes
+    E533F2435DC490F45AE6998F8B6649DCFD640E1817210FE0ADE9F596CE942476
+      ScratchpadLite-v1.17.zip, 931,275 bytes
+
+  The runner reports 1,176 tests passing - 588 Core without the font fixtures
+  and 588 App - warm startup median 728 ms over runs 2-5, spread 711 to 756,
+  idle working set 139.4 MB and private bytes 53.9 MB, exe 170.6 MB, windows
+  zip 71.1 MB with no font bundle, source zip 0.89 MB over 230 files. Those
+  startup and memory figures are the runner's smoke test and not the budget
+  check, which is the 806 ms measured above on a real PC.
+
+  The runner's 71.1 MB is the third consecutive tag at that figure, after
+  v1.15 and v1.16, which is the prediction the paragraph above declined to
+  make now settled by the event: fonts are not what sets the runner's archive
+  apart from this PC's.
+
   First gated at the second attempt. The first run of the gate had to use
   -SkipTests, because two tests were failing for a reason that had nothing to
   do with these packages, and the packages were cleared by comparison instead:
