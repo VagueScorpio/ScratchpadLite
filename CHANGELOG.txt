@@ -8,6 +8,7 @@ underneath. Old entries are never removed.
 Contents
 --------
 
+  (n/a) 2026-12-03  The source zip shipped whatever was in the folder
   v1.17 2026-12-02  Markdig 1.6.0, System.IO.Packaging 10.0.15
   (n/a) 2026-12-02  Three test-only bumps, and why StaFact stays on 1.2.69
   (n/a) 2026-12-02  Two font tests that decided each other's result
@@ -35,6 +36,65 @@ Contents
   v1.2  2026-11-08  Phase 2: fonts
   v1.1  2026-11-08  Phase 1: editor core
   v1.0  2026-11-08  Phase 0: skeleton and pipeline
+--------------------------------------------------------------------------------
+(n/a)  -  2026-12-03  -  The source zip shipped whatever was in the folder
+--------------------------------------------------------------------------------
+
+What
+  build.ps1's source-zip filter gains '.claude' in $excludedDirs, and its two
+  private-file patterns now match on the file name at any depth instead of on
+  a path from the repository root.
+
+  No version bump: this is the build script, and nothing in it reaches the
+  .exe. Same footing as b29a60a.
+
+Why
+  The source zip is built by walking the file system rather than by asking
+  git, on purpose, so that uncommitted work still ships at a phase gate. The
+  price is that every folder not meant to be published has to be named in one
+  list, and the comment above that list already said so, having been wrong
+  three times before (the blueprint, .optimization, then redteam and audit).
+
+  .claude was the fourth. A Claude Code session puts a git worktree under
+  .claude\worktrees, which is a complete second copy of this project.
+  Measured with one present: the filter selected 461 files where a release
+  ships 230, the extra 231 being that copy. No release was affected - the
+  workflow builds from a fresh clone, which has no worktrees, and the
+  published v1.17 zip is the clean 230 - but a local build.ps1 run would have
+  put both copies in the archive.
+
+  The second half is the one worth the words. $isBlueprint matched
+  'docs\*Blueprint*.md' against the path from the repository root, while the
+  walk that feeds it is recursive, so a blueprint one level down would not
+  have matched. The reassuring fact is that none ever was there: a git
+  worktree holds no ignored or untracked files, and the blueprint is
+  gitignored, so there was no copy to find. That is the whole reason it never
+  leaked. The pattern meant to stop it would not have.
+
+  So the protection rested on .gitignore alone, and a plain folder copy of the
+  project inside itself - which is not a git worktree and would carry the
+  ignored files with it - would have walked straight past that line. One
+  guard standing where two were assumed is the same shape as the faults this
+  project keeps finding: IA-002 and IA-192 in opposite directions, and the
+  AtomicWrite stream, where each unit was fine and the fit between two was
+  not.
+
+How
+  Found by asking a question with no suspicion behind it - whether CLAUDE.md
+  ships in the public zip, which it does - and then reading the filter that
+  decides.
+
+  Proved rather than reasoned about, in both directions. A probe blueprint and
+  a probe WHATS_LEFT.md were written into a nested folder and an ordinary .cs
+  file was placed beside them as a control: the two private files were
+  excluded, the control was selected, and the real root copies stayed
+  excluded. The control is the part that matters, because without it a zero
+  only means the folder was never walked. Total back to 230, .claude
+  contributing nothing, and build.ps1 parses clean.
+
+  The reasoning is in CLAUDE.md as well, since each half of the fix is one
+  line and both look like tidying from the outside.
+
 --------------------------------------------------------------------------------
 v1.17  -  2026-12-02  -  Markdig 1.6.0, System.IO.Packaging 10.0.15
 --------------------------------------------------------------------------------

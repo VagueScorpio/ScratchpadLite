@@ -326,11 +326,18 @@ Step 'Source zip'
 
 # The source zip is built by walking the file system, deliberately, so that
 # uncommitted work still ships at a phase gate. The cost of that is this list:
-# anything not meant to be published has to be named here, and three times now
+# anything not meant to be published has to be named here, and four times now
 # something has been added to the tree that was not (the blueprint, then
-# .optimization, then redteam and audit). Add new working folders here when you
-# create them.
-$excludedDirs = @('bin', 'obj', 'dist', '.git', '.vs', 'node_modules', '.optimization', 'redteam', 'audit')
+# .optimization, then redteam and audit, then .claude). Add new working folders
+# here when you create them.
+#
+# .claude is the fourth and the one that showed what the real failure is. A
+# Claude Code session puts a git worktree under .claude\worktrees, which is a
+# whole second copy of this project. Measured on 2026-12-03 with one present:
+# this filter selected 461 files where a release ships 230. No release was
+# affected, because the workflow builds from a fresh clone that has no
+# worktrees - but a local run of this script would have shipped both copies.
+$excludedDirs = @('bin', 'obj', 'dist', '.git', '.vs', 'node_modules', '.optimization', 'redteam', 'audit', '.claude')
 
 $sourceFiles = Get-ChildItem $repo -Recurse -File -Force | Where-Object {
     $relative = $_.FullName.Substring($repo.Length + 1)
@@ -347,13 +354,22 @@ $sourceFiles = Get-ChildItem $repo -Recurse -File -Force | Where-Object {
     # the public repository on the grounds that publishing the spec is the
     # user's call; the source zip is attached to a public release, so leaving
     # it in here would publish it anyway through the other door.
-    $isBlueprint = $relative -like 'docs\*Blueprint*.md'
+    #
+    # Matched on the file name, at any depth, not on 'docs\*Blueprint*.md'.
+    # The walk is recursive and the old pattern was anchored at the repository
+    # root, so a copy of the tree one level down - which is exactly what a
+    # worktree or a folder copied inside itself is - would not have matched it.
+    # What actually kept the blueprint out of every release so far is that it
+    # is gitignored and a git worktree therefore never contained one, not this
+    # line. That is too thin a thing to rely on twice.
+    $isBlueprint = $_.Name -like '*Blueprint*.md'
 
     # The maintainer's own list of outstanding work, for the same reason and
     # through the same door: .gitignore keeps it out of the public repository,
     # and this keeps it out of the zip attached to a public release. Note that
     # the walk above uses -Force, so being gitignored is not enough on its own.
-    $isPrivateNotes = $relative -eq 'WHATS_LEFT.md'
+    # Matched on the name at any depth, for the reason given above.
+    $isPrivateNotes = $_.Name -eq 'WHATS_LEFT.md'
 
     $isBundle = $_.Name -like 'ScratchpadLite-v*.zip'
 

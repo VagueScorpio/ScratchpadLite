@@ -34,23 +34,31 @@ That is a decision, not an oversight: this repository is public, and publishing
 the spec is the user's call rather than a side effect of `git add -A`. Do not
 commit it, and do not remove either exclusion.
 
-**The source zip's exclusions are anchored to the repository root, and its
-walk is not.** `build.ps1` builds that zip by walking the file system with
-`-Force`, deliberately, so uncommitted work still ships at a phase gate — and
-its own comment says to add new working folders to `$excludedDirs` as they
-appear. `.claude/` is one nobody added. Measured on 2026-12-03 with a worktree
-present under `.claude/worktrees/`: the filter selects **461 files instead of
-230**, the extra 231 being a second copy of the whole project. The published
-v1.17 zip is the clean 230, because the workflow builds from a fresh clone
-that has no worktrees; a local `build.ps1` run would have shipped both copies.
+**The source zip's exclusions must not be anchored to the repository root,
+because its walk is not.** `build.ps1` builds that zip by walking the file
+system with `-Force`, deliberately, so uncommitted work still ships at a phase
+gate. Two things were wrong with that on 2026-12-03 and both are fixed; the
+reasoning is here because the fix is one line each and easy to undo by tidying.
 
-The blueprint did **not** leak through that door, and the reason is worth
-knowing rather than assuming: a git worktree contains no ignored or untracked
-files, so there was no copy of the blueprint inside it to find. But
-`$isBlueprint` matches `docs\*Blueprint*.md` against the path from the
-repository root, so it would not match a copy one level down. The protection
-rests on the blueprint being gitignored, not on that pattern. A plain folder
-copy of the project inside itself would evade it.
+`.claude/` was not in `$excludedDirs`, and a Claude Code session puts a git
+worktree under `.claude/worktrees/` — a whole second copy of the project.
+Measured with one present: the filter selected **461 files where a release
+ships 230**. No release was affected, because the workflow builds from a fresh
+clone that has no worktrees, but a local `build.ps1` run would have shipped
+both copies. `.claude` is on the list now.
+
+`$isBlueprint` matched `docs\*Blueprint*.md` against the path from the
+repository root, so it would not have matched a copy one level down. **The
+blueprint had never leaked, and that pattern is not the reason** — a git
+worktree contains no ignored or untracked files, so there was simply no copy
+inside it to find. The protection rested on `.gitignore` alone. Both that
+pattern and `WHATS_LEFT.md`'s now match on the file name at any depth.
+
+Proved rather than reasoned about: a probe blueprint and a probe
+`WHATS_LEFT.md` were written to a nested folder, and an ordinary `.cs` file
+beside them was the control — the two were excluded while the control was
+selected, which is what tells you the zeros are exclusions and not an unwalked
+directory. Keep that control if you ever re-test this.
 
 ## Rules that are not yours to relax
 
