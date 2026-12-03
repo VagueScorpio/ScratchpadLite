@@ -117,6 +117,26 @@ How
   SHA-256s of the published assets go in the release notes on GitHub, where
   they describe the files they were taken from.
 
+  Correction, written after the tag build ran, and left here rather than
+  tidied away because the paragraph above is in the zip people are
+  downloading. "Its zip is smaller" is wrong, and so is the reason given for
+  it. The workflow's windows zip is 71.1 MB with no font bundle at all; this
+  PC's was 69.4 MB with 2 MB of fonts inside it. The runner's archive is the
+  bigger one, by about 1.7 MB, and the fonts are not what makes the
+  difference - v1.15 measured the same pair of numbers the same way round, so
+  it is a property of the two machines' compression, not of this release. The
+  fonts claim itself stands: the runner shipped the README alone, and the log
+  says so. What does not stand is the conclusion drawn from it, which was
+  reasoned rather than measured, in an entry that is partly about not doing
+  that.
+
+  What the runner measured, for the record: 1,176 tests (588 Core, 588 App -
+  the twelve font-fixture theories do not exist there, as CLAUDE.md says),
+  startup median 584 ms over runs 2-5, spread 560 to 621, first run 653 ms;
+  idle working set 139.1 MB, private bytes 53.8 MB; exe 170.5 MB, source zip
+  0.88 MB. Those are a smoke test, not the budget check - a shared runner is
+  not a real PC - and they are quieter than this machine's across the board.
+
   Not done, and this is the honest limit of it: nobody has opened the app,
   typed a line and chosen Save As .docx. The fault is fixed at the layer it
   lived in and the new test drives the real save path onto a real file, which
