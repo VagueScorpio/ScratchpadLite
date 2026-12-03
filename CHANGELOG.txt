@@ -108,6 +108,14 @@ How
   588 instead of 600. That is the documented pair of numbers in CLAUDE.md, not
   a regression - the App project's 588 is unaffected either way.
 
+  Closed on merge, 2026-12-03: the suite was run again on main in the main
+  checkout, where the fixtures do exist, and reports 1,188 - 600 Core and 588
+  App, nothing failed, nothing skipped. So the twelve the worktree could not
+  reach are accounted for by having run them, rather than only by explaining
+  their absence, and this is the number that covers the released tree. The two
+  font classes that used to decide each other's result pass together here,
+  which is the same run proving the (n/a) fix below.
+
   Against v1.16's 763 ms median and 170.5 MB exe: 0.1 MB of .exe, and a startup
   difference inside the spread of either measurement. That is what two packages
   loaded lazily through FormatRegistry should cost, and nothing loads Markdig
