@@ -102,10 +102,26 @@ How
 
   Test counts move from 1,183 to 1,188 - 600 Core and 588 App.
 
-  Not run on this PC for this entry: the full build gate. The suite passes;
-  startup, memory and size are unaffected by a FileStream flag, and the
-  measurements in the v1.15 entry above still stand. A release build and the
-  phase-gate numbers belong to whoever tags v1.16.
+  The gate, run in full on this PC rather than with -SkipTests, because a phase
+  gate must not skip tests: 1,188 tests pass, 600 Core and 588 App, no
+  warnings. Warm startup median 763 ms over runs 2-5, spread 744 to 823,
+  inside the 1.0 s budget; first run 726 ms. Idle working set 164.2 MB,
+  private bytes 90.2 MB. exe 170.5 MB, windows zip 69.4 MB, source zip 0.87 MB
+  over 230 files.
+
+  The windows zip measured here carries a 2 MB bundle of 12 font files, which
+  is this machine's own fonts/ folder - gitignored, so the workflow's build on
+  a clean runner ships the README alone and its zip is smaller. The same was
+  true at v1.15. No hashes here: the files users download are built by the
+  workflow from the tag and the archives are not reproducible (IV-008), so the
+  SHA-256s of the published assets go in the release notes on GitHub, where
+  they describe the files they were taken from.
+
+  Not done, and this is the honest limit of it: nobody has opened the app,
+  typed a line and chosen Save As .docx. The fault is fixed at the layer it
+  lived in and the new test drives the real save path onto a real file, which
+  is the strongest thing a test can say here. It is not a person using the
+  program, and a person using the program is what found this.
 
 --------------------------------------------------------------------------------
 v1.15  -  2026-12-01  -  The release of v1.12, v1.13 and v1.14
