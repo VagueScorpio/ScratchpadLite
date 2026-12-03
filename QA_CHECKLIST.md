@@ -175,6 +175,34 @@ So: bring a real `.docx` from Word and a real `.odt` from LibreOffice, open
 both, then save them from here and open them back in those programs and check
 neither offers to repair the file. A validator is not Word.
 
+**Half of that was done on 2026-12-02 (v1.16), and it found something.** A
+`.docx` saved by hand from the built `.exe` was opened in Word 2016 on this
+PC. Word read it with **no repair prompt**, no Protected View banner and no
+error: the text, the Calibri 11, the word count and the style gallery
+(`Normal`, `No Spacing`, `Heading`, `Heading 2`) all came through, and Word
+left the file's bytes unchanged. On the question this check actually asks,
+that is a pass.
+
+But Word opened it in **Compatibility Mode** — its title bar says so on every
+document this program writes. The cause is measured, not guessed:
+`DocxWriter` creates `word/settings.xml` only when fonts are being embedded,
+and even then it writes `w:embedTrueTypeFonts` alone, never a
+`w:compat/w:compatSetting` for `compatibilityMode`. Absent that setting Word
+assumes Word 2007. Confirmed by taking the very same file, adding nothing but
+a `settings.xml` with `compatibilityMode` 15 (plus its content-type override
+and relationship), and opening it again: the title read `handcheck-compat.docx
+- Word`, with no Compatibility Mode and with Word's accessibility checker
+going from "Unavailable" to "Good to go".
+
+Not a corruption and not a repair, so it does not fail this check. It is a
+wart on every Word document the program produces, and it is the first thing
+anybody has learned by actually opening one of these files in Word — which is
+the argument this section was already making.
+
+**Still not done:** the reading side. No file written by Word or LibreOffice
+has been opened by this program, which remains the wider gap. And nothing has
+touched LibreOffice or `.odt` by hand at all.
+
 ## 11. A .doc file
 
 > Open a .doc. It shows the "not supported" message and nothing breaks.
@@ -334,6 +362,7 @@ do on the machine that built the program, which is the part that proves least.
 | --- | --- | --- |
 | 1. No runtime on the `PATH` | Ran `ScratchpadLite.exe --measure-startup` with `DOTNET_ROOT` pointed at a folder that does not exist, `DOTNET_MULTILEVEL_LOOKUP=0`, and every `dotnet` entry stripped out of `PATH` | Launched and reached its first frame in **677 ms** |
 | 10. Save As `.docx`, by hand (2026-12-02, v1.16) | Launched `dist\ScratchpadLite\ScratchpadLite.exe` (FileVersion 1.16.0.0, built from `93caadc`), typed a line into the new document, pressed Ctrl+Shift+S, left the type at **Word Document (\*.docx)**, typed a name with **no extension** and clicked Save | **Saved.** The dialog supplied `.docx`, the status bar said `Saved handcheck.docx.`, the format indicator changed from `TXT` to `WORD DOCUMENT`, the title lost its asterisk, and no error appeared. On disk: 3,176 bytes, a valid OPC package of 6 parts, `word/document.xml` well-formed and holding the typed text |
+| 10. That file opened in Word (2026-12-02, v1.16) | Opened `handcheck.docx` in Word 2016 on this PC | **No repair prompt**, no Protected View, text and Calibri 11 and the style gallery all correct, 6 words as the app reported, and the file's SHA-256 unchanged afterwards. **But Word opened it in Compatibility Mode**, because `DocxWriter` never writes a `compatibilityMode` compat setting. Proved by adding only that setting to the same file, which then opened as an ordinary document. See check 10 above |
 | 19. Hand-off to a running copy | Started the app, waited for it to be listening, then ran the `.exe` again with a file path | The second copy **exited on its own**, one process was left, and the first copy's log reads `opened handed-over.txt (Plain Text, 1 blocks, 0 warnings)` |
 | 20. Display scaling | Rendered the editor to a bitmap at 96 and 192 DPI and compared them | Text, pilcrows, space dots and the tab arrow are all **drawn at the higher resolution**, not scaled up from the lower one |
 | 22. Read-only program folder | Copied the folder, denied `FILE_WRITE_DATA` and `FILE_ADD_SUBDIRECTORY` on it with `icacls`, then ran the `.exe` | Ran in **686 ms**, created **nothing** beside the `.exe`, and put settings, styles, logs, the font cache and the recovery folder in `%LOCALAPPDATA%\ScratchpadLite` |
