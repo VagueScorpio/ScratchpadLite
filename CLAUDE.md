@@ -2,8 +2,15 @@
 
 A portable Windows word processor: C# / WPF / .NET 10, shipping as one
 self-contained `.exe`. Finished through Phase 10, which was the last one.
-`v1.11` is the newest release; `main` is at v1.14, and v1.12, v1.13 and v1.14
-are pushed but untagged, so nothing has built them on a clean runner.
+`v1.17` is the newest release and `main` is at v1.17, so there is nothing
+pushed-but-unreleased to catch up on. There is no v1.12, v1.13 or v1.14 tag
+and there never will be: their work shipped inside v1.15, which is what that
+entry in `CHANGELOG.txt` is for. `git tag` is the list — v1.10, v1.11, v1.15,
+v1.16, v1.17 — and it is shorter than the version history on purpose.
+
+Do not trust this paragraph over `git tag` and `gh release list`. It was three
+releases out of date before anybody noticed, because every release updates
+`CHANGELOG.txt` and nothing makes it update this.
 
 Read these before changing anything:
 
@@ -26,6 +33,24 @@ of the repository by `.gitignore` and out of the source zip by `build.ps1`.
 That is a decision, not an oversight: this repository is public, and publishing
 the spec is the user's call rather than a side effect of `git add -A`. Do not
 commit it, and do not remove either exclusion.
+
+**The source zip's exclusions are anchored to the repository root, and its
+walk is not.** `build.ps1` builds that zip by walking the file system with
+`-Force`, deliberately, so uncommitted work still ships at a phase gate — and
+its own comment says to add new working folders to `$excludedDirs` as they
+appear. `.claude/` is one nobody added. Measured on 2026-12-03 with a worktree
+present under `.claude/worktrees/`: the filter selects **461 files instead of
+230**, the extra 231 being a second copy of the whole project. The published
+v1.17 zip is the clean 230, because the workflow builds from a fresh clone
+that has no worktrees; a local `build.ps1` run would have shipped both copies.
+
+The blueprint did **not** leak through that door, and the reason is worth
+knowing rather than assuming: a git worktree contains no ignored or untracked
+files, so there was no copy of the blueprint inside it to find. But
+`$isBlueprint` matches `docs\*Blueprint*.md` against the path from the
+repository root, so it would not match a copy one level down. The protection
+rests on the blueprint being gitignored, not on that pattern. A plain folder
+copy of the project inside itself would evade it.
 
 ## Rules that are not yours to relax
 
