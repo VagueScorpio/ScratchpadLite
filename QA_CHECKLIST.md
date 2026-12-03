@@ -146,6 +146,17 @@ guide's fidelity matrix is printed from.
 > Open a .docx made in Word and an .odt made in LibreOffice. Formatting looks
 > right. Save them and reopen in Word / LibreOffice with no repair prompt.
 
+**Correction, v1.16.** The writing side's test coverage read better than it
+was, and this check is where that mattered most. Everything below validated
+documents written to a `MemoryStream` — and from v1.4 to v1.15 a `.docx`
+written to a *file* did not get written at all: `FileOps.AtomicWrite` opened
+its temporary file write-only and the Open XML packaging layer reads back what
+it writes, so Save As .docx failed outright with "could not be saved." Reported
+by the user, not by any test or audit pass. `FileOpsTests.ADocumentIsSavedIn`
+`EveryFormatThroughARealFile` now writes every format through the real file
+stream. Read the paragraph below about round trips as applying to the writing
+side too: a validator is not a save, either.
+
 **Test** for the writing side: every `.docx` this app writes passes
 `OpenXmlValidator` with zero errors (`DocxTests`), and every `.odt` has its
 `mimetype` first and uncompressed with resolving style references (`OdtTests`).

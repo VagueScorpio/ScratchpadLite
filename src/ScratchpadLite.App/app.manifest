@@ -2,7 +2,7 @@
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <!-- Kept in step with <Version> in Directory.Build.props by the
        CheckManifestVersion target in ScratchpadLite.App.csproj (IA-217). -->
-  <assemblyIdentity version="1.15.0.0" name="ScratchpadLite.app" />
+  <assemblyIdentity version="1.16.0.0" name="ScratchpadLite.app" />
 
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>

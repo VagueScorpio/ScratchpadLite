@@ -52,6 +52,40 @@ internal static class FileOps
     /// <summary>
     /// Writes a file so that an interruption cannot damage the old one.
     /// </summary>
+    /// <remarks>
+    /// The stream handed to <paramref name="writeContent"/> is opened
+    /// <c>ReadWrite</c>, and that one word is the difference between Save As
+    /// .docx working and not working at all.
+    /// <para>
+    /// A .docx is an OPC package, and the packaging layer reads back what it
+    /// has written - it keeps the archive's central directory and the
+    /// relationship parts in the stream rather than in memory. So
+    /// <c>WordprocessingDocument.Create</c> tests <c>CanRead</c> on its first
+    /// line and throws "The stream was not opened for reading", which this
+    /// method turned into "&lt;name&gt;.docx could not be saved." with nothing
+    /// a user could act on.
+    /// </para>
+    /// <para>
+    /// It had been <c>FileAccess.Write</c> since Phase 4, so Save As .docx had
+    /// failed in every release from v1.4 to v1.15 - the one format the Save As
+    /// dropdown calls "Word Document". .odt, .md and .txt were unaffected,
+    /// which is what hid it: a zip through System.IO.Compression and a
+    /// StreamWriter write forwards and never read. .rtf never comes here at
+    /// all.
+    /// </para>
+    /// <para>
+    /// No test caught it because every DOCX test writes to a MemoryStream,
+    /// which is readable, and this temporary file is the only stream the
+    /// program itself ever hands a writer. Nor was it an audit finding: three
+    /// inspection passes and a verification pass read the line and saw nothing
+    /// wrong, because nothing is wrong with it until you know what the caller
+    /// does with the stream. It took a user reporting it, on 2026-12-02.
+    /// </para>
+    /// <para>
+    /// Read access costs nothing: the file was created by this process, a
+    /// moment ago, in a folder it has just proved it can write to.
+    /// </para>
+    /// </remarks>
     /// <param name="path">The file to write.</param>
     /// <param name="writeContent">Writes the new content to the stream given.</param>
     /// <param name="keepBak">Keep the previous version as <c>.bak</c>.</param>
@@ -85,7 +119,13 @@ internal static class FileOps
                        new FileStreamOptions
                        {
                            Mode = FileMode.CreateNew,
-                           Access = FileAccess.Write,
+
+                           // ReadWrite, not Write: the OPC packaging layer
+                           // behind .docx reads back what it writes, and this
+                           // is the only stream the program ever hands a
+                           // format writer. See the remarks above before
+                           // narrowing it. Not a permission left too wide.
+                           Access = FileAccess.ReadWrite,
                            Share = FileShare.None,
                        }))
             {

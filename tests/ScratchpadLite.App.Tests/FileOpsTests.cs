@@ -6,6 +6,7 @@ using System.IO;
 using System.Text;
 using ScratchpadLite.App.Services;
 using Xunit;
+using Ir = ScratchpadLite.Tests.Shared.Ir;
 
 namespace ScratchpadLite.App.Tests;
 
@@ -33,6 +34,64 @@ public class FileOpsTests : IDisposable
 
     private static void Write(Stream stream, string text) =>
         stream.Write(Encoding.UTF8.GetBytes(text));
+
+    /// <summary>Every format a Save As can choose and a handler writes.</summary>
+    /// <remarks>
+    /// .rtf is left out on purpose: it is written by WPF on the FlowDocument
+    /// and never goes through <see cref="DocumentIo.WriteAsync"/>.
+    /// </remarks>
+    public static TheoryData<string> WritableFormats =>
+        [".docx", ".odt", ".md", ".markdown", ".txt"];
+
+    /// <summary>
+    /// A save lands on disk in every format, through the real file stream.
+    /// </summary>
+    /// <remarks>
+    /// The test that was missing for eleven versions. Every other
+    /// format test writes to a MemoryStream, which is readable and seekable
+    /// and so proves nothing about the stream the program actually hands a
+    /// writer: <c>FileOps.AtomicWrite</c>'s temporary file, which was opened
+    /// <c>FileAccess.Write</c>. The OPC packaging layer behind .docx reads
+    /// back what it has written, so <c>WordprocessingDocument.Create</c>
+    /// refused the stream and every Save As .docx failed - while .odt, .md and
+    /// .txt, which only write forwards, were fine. A round trip through a
+    /// MemoryStream could not have caught it and neither could a test of one
+    /// format; this asserts the pairing of the two halves.
+    /// </remarks>
+    [Theory]
+    [MemberData(nameof(WritableFormats))]
+    public async Task ADocumentIsSavedInEveryFormatThroughARealFile(string extension)
+    {
+        var path = Path("saved" + extension);
+
+        var document = Ir.Document(Ir.Para("the quick brown fox", bold: true));
+
+        await DocumentIo.WriteAsync(
+            document,
+            path,
+            StyleSheet.Default,
+            keepBak: false,
+            options: null,
+            CancellationToken.None);
+
+        Assert.True(File.Exists(path), $"{extension} wrote no file");
+        Assert.True(new FileInfo(path).Length > 0, $"{extension} wrote an empty file");
+
+        var handler = Core.Formats.FormatRegistry.For(extension)!;
+
+        if (handler is Core.Formats.IStyledFormat styled)
+        {
+            styled.Styles = StyleSheet.Default;
+        }
+
+        using var stream = File.OpenRead(path);
+        var reopened = handler.Read(stream, path, CancellationToken.None).Document;
+
+        Assert.Contains(
+            "the quick brown fox",
+            reopened.Blocks.OfType<Paragraph>().SelectMany(p => p.Inlines)
+                .OfType<TextRun>().Select(r => r.Text));
+    }
 
     [Fact]
     public void ANewFileIsWritten()

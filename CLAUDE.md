@@ -150,13 +150,33 @@ test-only packages grouped into separate pull requests.
 ## Building and testing
 
 ```powershell
-dotnet test ScratchpadLite.slnx        # 1183 locally: 600 Core + 583 App
+dotnet test ScratchpadLite.slnx        # 1188 locally: 600 Core + 588 App
 ./build/build.ps1                      # publish, measure startup, both zips
 ./build/build.ps1 -SkipTests           # publish only
 ```
 
 `build.ps1` prints what every phase gate reports: test counts, warm startup
 median and spread, idle memory, `.exe` size, both zip sizes and their SHA-256s.
+
+**A `MemoryStream` round trip is not a test of saving.** It proves the writer
+and the reader agree with each other, which is the thing they are least likely
+to get wrong. It cannot prove the writer accepts the stream the *program*
+hands it, because it is not that stream — and the program has exactly one, the
+temporary file inside `FileOps.AtomicWrite`.
+
+That gap hid the worst bug this project has had. `AtomicWrite` opened its temp
+file `FileAccess.Write`; a `.docx` is an OPC package and the packaging layer
+reads back what it has written, so `WordprocessingDocument.Create` threw on its
+first line and **Save As .docx failed in every release from v1.4 to v1.15** —
+the one format the dropdown calls "Word Document". `.odt`, `.md` and `.txt`
+write forwards and never read, so they worked and hid it; `.rtf` does not use
+that path at all. Eleven versions of DOCX tests, three inspection passes and a
+verification pass all missed it, because every one of them looked at one unit
+at a time and the fault was in the fit between two. Fixed in v1.16, with
+`FileOpsTests.ADocumentIsSavedInEveryFormatThroughARealFile` standing over it.
+
+Add a format and you add it to that theory's list. Do not narrow
+`AtomicWrite`'s stream back to `Write` as an over-broad permission tidied up.
 
 **A test never asserts something about the machine it runs on.** Resolving a
 system font *by name* needs the Windows font cache service, which a bare runner
@@ -182,7 +202,9 @@ higher number and conclude the twelve below are wrong.)
 - **Twelve `[Theory]` cases disappear** when the font fixtures are absent,
   because their data source yields nothing. These are the only ones that change
   the total: **600 Core with fixtures, 588 without.** CI, which has no fixtures,
-  sees the lower number.
+  sees the lower number. (The App project also totals 588 as of v1.16. That is
+  a coincidence of two unrelated counts, not the same number twice — the
+  fixtures change nothing in the App project.)
 - **About twenty more test methods run and return early**, and still report as
   passed. They do not move the count at all, so no total will ever reveal them.
 

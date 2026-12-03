@@ -8,6 +8,7 @@ underneath. Old entries are never removed.
 Contents
 --------
 
+  v1.16 2026-12-02  Save As .docx never worked
   v1.15 2026-12-01  The release of v1.12, v1.13 and v1.14
   v1.14 2026-11-28  The verification pass's five smaller findings
   v1.13 2026-11-28  The DOCX depth guard, moved in front of the SDK
@@ -31,6 +32,81 @@ Contents
   v1.2  2026-11-08  Phase 2: fonts
   v1.1  2026-11-08  Phase 1: editor core
   v1.0  2026-11-08  Phase 0: skeleton and pipeline
+--------------------------------------------------------------------------------
+v1.16  -  2026-12-02  -  Save As .docx never worked
+--------------------------------------------------------------------------------
+
+What
+  FileOps.AtomicWrite opens its temporary file FileAccess.ReadWrite instead of
+  FileAccess.Write. That is the whole fix, and it makes Save As .docx work.
+
+  It had never worked. Reported by the user against the released v1.15: a new
+  document could be saved as .odt, .rtf, .md and .txt, and saving it as .docx
+  put up "Untitled 1.docx could not be saved." and nothing else. Nothing about
+  the document mattered - new or old, empty or full, Save or Save As. The same
+  was true of every release from v1.4, which is where DOCX arrived, so the one
+  format the program leads with and names "Word Document" in the Save As
+  dropdown has not been writable in any build anybody could download.
+
+  Also added: FileOpsTests.ADocumentIsSavedInEveryFormatThroughARealFile, five
+  cases, which writes a document to a real file through DocumentIo.WriteAsync
+  and reads it back, for .docx, .odt, .md, .markdown and .txt.
+
+Why
+  A .docx is an OPC package, and the packaging layer reads back what it has
+  written - the archive's central directory and the relationship parts live in
+  the stream, not in memory. So WordprocessingDocument.Create tests CanRead on
+  its first line and throws OpenXmlPackageException, "The stream was not opened
+  for reading", before a single byte of the document is written. AtomicWrite
+  turns everything it catches into a SaveException, so what reached the screen
+  was the generic "could not be saved" with the real reason only in the log.
+
+  .odt, .md and .txt were fine for the reason .docx was not: a zip written
+  through System.IO.Compression, and a StreamWriter, write forwards and never
+  read. .rtf never goes through this path at all - WPF writes it on the UI
+  thread, on the FlowDocument. So the one write-only stream in the program met
+  the one writer that needs to read, and the other four formats hid it.
+
+  On why eleven versions of tests missed it. Every DOCX test - the format
+  tests, the bridge round trips, the edited-content round trips, the font
+  embedding tests - writes to a MemoryStream, which is readable and seekable
+  and writable. A MemoryStream round trip proves the writer agrees with the
+  reader; it cannot prove the writer accepts the stream the program gives it,
+  because it is not that stream. The program has exactly one such stream, and
+  no test had ever used it. CLAUDE.md already says the suite covers what a test
+  can reach and that this is not the same as verified; this is what that reads
+  like when it bites.
+
+  Nor was it an audit finding. Three passes of inspection and an independent
+  verification pass read FileOps.AtomicWrite - IA-187 added the temp sweep a
+  few lines below it and IV-008 is about what this very method produces - and
+  none of them saw anything wrong with FileAccess.Write, because nothing is
+  wrong with it until you know what the caller does with the stream. An audit
+  that reads one unit at a time is exactly the wrong shape for a fault that
+  lives in the fit between two.
+
+  Read access costs nothing. The file was created by this process, a moment
+  ago, with FileMode.CreateNew in a folder it has just proved it can write to.
+
+How
+  One line in src/ScratchpadLite.App/Services/FileOps.cs, with a comment saying
+  what reads the stream back and why the other formats did not care, so that
+  nobody tidies ReadWrite back to Write as an over-broad permission.
+
+  The new test is in the App project rather than Core because AtomicWrite is an
+  App service, and it is a [Theory] over every writable format that a handler
+  writes rather than a .docx test, so the next format added is covered by
+  being added to one list. Checked by reverting the one word: the .docx case
+  fails with the OpenXmlPackageException above and the other four pass, which
+  is the reported symptom exactly.
+
+  Test counts move from 1,183 to 1,188 - 600 Core and 588 App.
+
+  Not run on this PC for this entry: the full build gate. The suite passes;
+  startup, memory and size are unaffected by a FileStream flag, and the
+  measurements in the v1.15 entry above still stand. A release build and the
+  phase-gate numbers belong to whoever tags v1.16.
+
 --------------------------------------------------------------------------------
 v1.15  -  2026-12-01  -  The release of v1.12, v1.13 and v1.14
 --------------------------------------------------------------------------------
