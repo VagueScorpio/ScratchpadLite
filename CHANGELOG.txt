@@ -8,6 +8,8 @@ underneath. Old entries are never removed.
 Contents
 --------
 
+  v1.17 2026-12-02  Markdig 1.6.0, System.IO.Packaging 10.0.15
+  (n/a) 2026-12-02  Three test-only bumps, and why StaFact stays on 1.2.69
   (n/a) 2026-12-02  Two font tests that decided each other's result
   v1.16 2026-12-02  Save As .docx never worked
   v1.15 2026-12-01  The release of v1.12, v1.13 and v1.14
@@ -33,6 +35,154 @@ Contents
   v1.2  2026-11-08  Phase 2: fonts
   v1.1  2026-11-08  Phase 1: editor core
   v1.0  2026-11-08  Phase 0: skeleton and pipeline
+--------------------------------------------------------------------------------
+v1.17  -  2026-12-02  -  Markdig 1.6.0, System.IO.Packaging 10.0.15
+--------------------------------------------------------------------------------
+
+What
+  The two shipped packages move: Markdig 0.42.0 to 1.6.0, System.IO.Packaging
+  10.0.14 to 10.0.15. Dependabot's PR #6, taken as it stood. No code changed.
+
+  PR #4 carried the identical diff and PR #2 the same two bumps written the
+  pre-central-package-management way, straight onto PackageReference in
+  ScratchpadLite.Core.csproj; both are closed as superseded. #2 could not have
+  been merged in any case - Directory.Packages.props makes an inline Version
+  attribute a build error, and GitHub already had it as CONFLICTING.
+
+Why
+  What the versions actually change, read upstream rather than from the pull
+  request body - which is written by a third party, and which here showed only
+  1.6.0, 1.5.1 and 1.5.0 and so never mentioned the one part that matters.
+
+  Markdig crosses a major version. 1.0.0 was "Remove obsolete APIs" plus a
+  target-framework change: net9.0 dropped, net10.0 added, licence still
+  BSD-2-Clause. Nothing this project calls was removed - it uses
+  MarkdownPipelineBuilder, UseAdvancedExtensions, Markdown.Parse and the syntax
+  tree types, and the one rename in the 1.x line, ParseSetexHeadings in 1.5.1,
+  is something it never calls. 1.3.0 fixed Markdig's own configurable nesting
+  depth limit, which sits upstream of Limits.CheckDepth at the IR boundary, so
+  that is a small gain and not a risk to the one-depth-limit rule.
+
+  System.IO.Packaging 10.0.15 is a servicing rev of the whole .NET 10.0.15
+  band, 10 November 2026. It appears in that release's list of updated packages
+  with no change of its own described, and none of the release's CVEs are in
+  Packaging. The pin's reason is unaffected: it is still above the version the
+  Open XML SDK asks for transitively, which carries GHSA-f32c-w444-8ppv.
+
+  This package is worth more than a green test run, because it sits directly
+  under the fault v1.16 fixed: the OPC layer that reads back what it writes is
+  this package. So FileOpsTests.ADocumentIsSavedInEveryFormatThroughARealFile
+  was run on its own as well as in the suite - all five cases pass, .docx
+  included, through a real file rather than a MemoryStream.
+
+How
+  Only Directory.Packages.props, which is where versions live, so the bump is
+  two lines. Version moves to 1.17 in Directory.Build.props and the
+  assemblyIdentity in app.manifest follows, which the CheckManifestVersion
+  target enforces anyway. THIRD_PARTY_LICENSES.txt records the new versions and
+  what they cost.
+
+  Measured on this PC, publish and startup only: warm startup median 797 ms
+  over runs 2-5, spread 753 to 832, inside the 1.0 s budget; first run 773 ms.
+  Idle working set 160.7 MB, private bytes 86.1 MB. exe 170.6 MB, windows zip
+  68.5 MB, source zip 0.88 MB over 230 files. Against v1.16's 763 ms and
+  170.5 MB that is 0.1 MB of .exe and a startup difference inside the spread of
+  either measurement - which is what two packages loaded lazily through
+  FormatRegistry should cost, and nothing loads Markdig until a .md file is
+  opened.
+
+  No hashes quoted. The builds are not reproducible (IV-008) and these zips are
+  not the ones a user would download.
+
+  The gate was NOT run in full, and this is the honest part of the entry: it
+  was run with -SkipTests, which it warns is never allowed for a phase gate.
+  The suite does not pass on this machine, for a reason that has nothing to do
+  with these packages - see the (n/a) entry below. The packages were cleared
+  instead by comparison: with all six versions reverted to their old values the
+  same two tests fail, and with the bumps applied the same two fail and no
+  others. So this bump introduces no failure. It also means v1.17 has not had a
+  full gate, and should get one once the test collision is settled.
+
+--------------------------------------------------------------------------------
+(n/a)  -  2026-12-02  -  Three test-only bumps, and why StaFact stays on 1.2.69
+--------------------------------------------------------------------------------
+
+What
+  Three of the four packages in Dependabot's PR #5: Microsoft.NET.Test.Sdk
+  17.12.0 to 18.12.0, xunit 2.9.2 to 2.9.3, xunit.runner.visualstudio 2.8.2 to
+  4.0.1. The fourth, Xunit.StaFact 4.0.24, was refused and stays at 1.2.69.
+
+  No version bump, because none of this reaches the .exe - the same rule that
+  left v1.10 alone for 1cf8a3d and b29a60a.
+
+  PR #3 carried the identical four bumps on an older directory-scoped branch
+  and is closed as superseded. Both duplicate pairs exist because central
+  package management landed between 14 November and 1 December, so Dependabot
+  re-scoped from the project folders to the root Directory.Packages.props and
+  left the earlier branches behind.
+
+  .github/dependabot.yml now ignores Xunit.StaFact major versions, beside the
+  System.IO.Packaging ignore and for the same kind of reason.
+
+Why
+  1.2.69 is the last Xunit.StaFact built against xunit v2, which is the line
+  this solution is on. Checked against each package's nuspec on nuget.org
+  rather than its release notes: 1.2.69 depends on
+  xunit.extensibility.execution 2.4.2, and every release from 2.0.44 onward
+  depends on xunit.v3.extensibility.core instead - 2.0.44 on 1.0.0, 2.1.7 on
+  2.0.0, 3.0.13 on 3.0.0, 4.0.24 on 4.0.0. StaFact's own notes for its v2 say
+  it plainly: "Target xUnit v3 for our v2 release".
+
+  So taking StaFact 4.0.24 is not a dependency bump. It is migrating
+  ScratchpadLite.App.Tests from xunit v2 to xunit v3, and 76 test methods in it
+  wear [StaFact] or [StaTheory]. Dependabot proposed exactly that in the same
+  pull request that keeps xunit on 2.9.3, so the two halves of #5 contradict
+  each other and it could never have been merged whole. Nothing in its title or
+  summary says so; the fact is one line buried at 779 of an 817-line body,
+  which is the reason CLAUDE.md says to read the diff and the upstream notes
+  rather than what the pull request claims.
+
+  Without the ignore, that same unmergeable pull request returns every month.
+  The 1.x line still comes through, so a real StaFact fix is not blocked. An
+  xunit v3 migration is a job of its own and nobody has asked for it.
+
+  On the other three. Test.Sdk 18.12.0's headline is CVE-2026-105544, and the
+  release notes themselves say the affected package, Microsoft.TestPlatform.CLI,
+  is not a dependency of Microsoft.NET.Test.Sdk - so this is not a security fix
+  for this repository, however it reads. xunit 2.9.3 is the last of the v2 line.
+  runner.visualstudio 4.0.1 crosses two majors but still runs v1, v2 and v3
+  tests, which its nuspec states and the suite confirms.
+
+How
+  Three lines in Directory.Packages.props, with a comment over the StaFact pin
+  recording the nuspec evidence so the next session does not have to rediscover
+  it, and a matching comment in .github/dependabot.yml over the new ignore.
+
+  Found while verifying this, and left for a person: two tests fail whenever
+  FontRegistryTests runs before EmbeddedFontTests.
+  FontRegistryTests.AFontFolderFontBecomesUsableAndResolvesToItsCachedCopy
+  copies arial.ttf into the font folder as sp-test-font.ttf, with a comment
+  saying it is "named so it cannot collide with an installed font" - but
+  renaming the file does not rename the family. The copy is still called Arial
+  inside, FontPreparer.CheckFolder indexes it under that name, and
+  FontRegistry.Resolve("Arial", doc) then returns the cached folder copy where
+  EmbeddedFontTests asserts the plain system family. Both classes sit in
+  Collection(nameof(AppHost)), so they are serialised in one collection and
+  whichever runs first decides the result.
+
+  It is not these packages: reverting all six to their old versions leaves the
+  same two failures, and --filter EmbeddedFontTests alone passes 5 of 5 while
+  --filter "EmbeddedFontTests|FontRegistryTests" fails the two every time. A
+  worktree at pristine v1.16 passes both, so the ordering differs between
+  checkouts and that part is unexplained.
+
+  Not fixed here on purpose, because the fix needs a decision rather than a
+  patch: if a folder-installed font named Arial should shadow the system Arial -
+  which is close to the point of having a font folder - then it is
+  EmbeddedFontTests' assertions that are wrong, not FontRegistryTests. Putting
+  either answer inside a dependency bump would bury it. It is the same shape as
+  the AtomicWrite fault above: each unit is fine and the fit between two is not.
+
 --------------------------------------------------------------------------------
 (n/a)  -  2026-12-02  -  Two font tests that decided each other's result
 --------------------------------------------------------------------------------
