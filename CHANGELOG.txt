@@ -95,6 +95,29 @@ How
   The reasoning is in CLAUDE.md as well, since each half of the fix is one
   line and both look like tidying from the outside.
 
+  Confirmed in the archive, 2026-12-06. Everything above was measured by
+  running the filter's own predicate over the tree, which is not the same as
+  running the script, so the gate was run in full with the worktree still
+  present under .claude\worktrees. The source zip holds 231 entries: 230
+  files and the FILES.txt that lists them, whose own tally line reads "230
+  files, 2862 KB". Zero entries match worktrees, .claude, Blueprint or
+  WHATS_LEFT.md. CLAUDE.md is in there, which is the question that started
+  this.
+
+  That run also reports 1,188 tests passing, 600 Core and 588 App, no
+  warnings; warm startup median 715 ms over runs 2-5, spread 672 to 765,
+  inside the 1.0 s budget; idle working set 164.7 MB, private bytes 89.9 MB;
+  exe 170.6 MB with a 2 MB font bundle, windows zip 69.5 MB, source zip
+  0.89 MB. The code is identical to the v1.17 tag - only the build script
+  changed - so the 715 ms against that entry's 806 ms is the spread of the
+  measurement rather than a change in the program, which is the same reason
+  neither number is quotable as the other.
+
+  No hashes from this build are recorded. These are local zips and the ones
+  people download are the runner's, listed in the v1.17 entry below. The
+  builds are not reproducible (IV-008), so a local hash differing from the
+  published one is not evidence of anything.
+
 --------------------------------------------------------------------------------
 v1.17  -  2026-12-02  -  Markdig 1.6.0, System.IO.Packaging 10.0.15
 --------------------------------------------------------------------------------
