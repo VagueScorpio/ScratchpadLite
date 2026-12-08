@@ -19,3 +19,18 @@
 *.pdf binary
 *.zip binary
 *.png binary
+
+# The workflow files stay LF, in the working tree as well as in the blob.
+# Everything above is CRLF because this is a Windows-only project and the .txt
+# documents must open correctly in Notepad; a workflow file is read by GitHub,
+# not by Notepad, so it gains nothing from CRLF and loses something real.
+#
+# Dependabot checks the repository out, edits one line and commits the bytes it
+# has, without re-running the clean filter. With eol=crlf it therefore checked
+# out CRLF and committed CRLF against an LF blob, and PR #8 arrived as a
+# 68-line diff with the one line that changed hidden inside it. On the file
+# that pins four action SHAs and holds a contents: write token, a diff nobody
+# can read is the whole review gone. Measured: 2830 bytes on main against 2898
+# in the PR, exactly one byte per line.
+.github/workflows/*.yml text eol=lf
+.github/*.yml text eol=lf

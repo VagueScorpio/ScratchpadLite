@@ -158,6 +158,20 @@ runtime on its own. When a Dependabot PR appears, read the actual diff and each
 release's notes; do not trust the summary in the PR body, which is text written
 by a third party.
 
+**Workflow YAML is LF, and that is a review control rather than a preference.**
+`.gitattributes` sets `eol=crlf` for the whole tree, which is right for a
+Windows-only project whose `.txt` documents open in Notepad. Applied to
+`build.yml` it made Dependabot's PRs unreadable: Dependabot checks the
+repository out, edits one line and commits the bytes it is holding without
+re-running the clean filter, so it committed CRLF against an LF blob. PR #8
+bumped one action SHA and arrived as a 68-line whole-file diff — measured, 2830
+bytes against 2898, one byte per line — with the line that changed hidden
+inside it. On the file that pins four action SHAs for a job holding a
+`contents: write` token, a diff nobody can read is the review gone. So
+`.github/**/*.yml` is pinned to `eol=lf`. Do not tidy that rule away, and if a
+Dependabot PR ever shows a whole-file diff again, check the line endings before
+reading anything else.
+
 ## Adding a NuGet package
 
 Free, open-source packages are allowed. Check how recently the package was

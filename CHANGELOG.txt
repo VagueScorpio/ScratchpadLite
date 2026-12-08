@@ -8,6 +8,7 @@ underneath. Old entries are never removed.
 Contents
 --------
 
+  (n/a) 2026-12-07  action-gh-release 3.0.5, and a diff nobody could read
   (n/a) 2026-12-03  The source zip shipped whatever was in the folder
   v1.17 2026-12-02  Markdig 1.6.0, System.IO.Packaging 10.0.15
   (n/a) 2026-12-02  Three test-only bumps, and why StaFact stays on 1.2.69
@@ -36,6 +37,101 @@ Contents
   v1.2  2026-11-08  Phase 2: fonts
   v1.1  2026-11-08  Phase 1: editor core
   v1.0  2026-11-08  Phase 0: skeleton and pipeline
+--------------------------------------------------------------------------------
+(n/a)  -  2026-12-07  -  action-gh-release 3.0.5, and a diff nobody could read
+--------------------------------------------------------------------------------
+
+What
+  build.yml's softprops/action-gh-release pin moves from 8a0cd65 (v3.0.4) to
+  88b7839 (v3.0.5). .gitattributes now holds .github yml files at LF in the
+  working tree as well as in the blob.
+
+  Dependabot's PR #8 proposed that same bump and was closed unmerged; the one
+  line was applied by hand instead, for the reason below.
+
+  No version bump: the workflow cannot reach the .exe. Same footing as
+  b29a60a.
+
+Why
+  PR #8's diff was 68 lines long for a one-line change. Measured: main's blob
+  is 2830 bytes and the PR's is 2898, which is 68 lines and exactly one extra
+  byte each - the file arrived converted from LF to CRLF, and the SHA that
+  actually changed was hidden inside a whole-file replacement.
+
+  The cause is this repository's own .gitattributes. '* text=auto eol=crlf' is
+  right for a Windows-only project whose .txt documents must open in Notepad,
+  but it also means a fresh checkout of a workflow file is CRLF while the blob
+  is LF. Dependabot checks out, edits one line and commits the bytes it is
+  holding without re-running the clean filter, so it committed CRLF against an
+  LF blob. It will do the same thing every month until the attribute changes,
+  which is why the fix is the attribute and not this one PR.
+
+  It matters on this file more than on most. build.yml pins four action SHAs
+  and the job holds a contents: write token building an unsigned .exe that
+  users download. CLAUDE.md's rule is to read the actual diff rather than the
+  PR body - and the diff was the thing that had been made unreadable. A review
+  that cannot see what changed is not a review, however carefully it is done.
+
+  What 3.0.5 actually changes, read from the source and from GitHub's own
+  release notes rather than from the PR body:
+
+    - Release discovery moves from REST listReleases to a GraphQL query, with
+      a REST fallback only on 404, 405 or 501 (for servers such as Gitea that
+      have no GraphQL endpoint).
+    - An asset-only run on an existing release skips the metadata PATCH when
+      every field is unchanged.
+    - Overlapping 'files' globs now dedupe through a Set.
+    - glob 14.0.3 -> 14.0.6 is the only runtime dependency that moved; the
+      other three in that bump are devDependencies and never reach dist.
+    - action.yml changed in description text only: no input renamed, no
+      default moved, nothing new required.
+
+  Two of those touch this project.
+
+  The GraphQL move is on the path every release here takes. Pushing a v* tag
+  creates the tag but no release, so getReleaseByTag 404s, draft discovery
+  runs, and that is now the GraphQL call. It carries the same GITHUB_TOKEN and
+  needs only contents: read, which contents: write includes - but the REST
+  fallback is keyed to 404/405/501, so a permissions refusal would not fall
+  back, it would throw. This is reasoned, not measured, and it cannot be
+  measured without a real tag: a workflow_dispatch run never reaches the
+  attach step, because that step is gated on startsWith(github.ref,
+  'refs/tags/v'). The next tag is the test. If it fails, the release simply
+  has no assets and they get attached by hand, which is what v1.10 did.
+
+  fail_on_unmatched_files: true survives. unmatchedPatterns was rewritten from
+  a reduce into patterns.filter(p => patternFiles(p).next().done), which still
+  reports a pattern matching nothing; it only stops statting the rest once it
+  has one hit.
+
+  One thing to leave alone: with generate_release_notes: true, 3.0.5 replaces
+  existing notes on a rerun, manual edits included. This project writes its
+  release notes by hand, so that input stays unset.
+
+How
+  Both tags were dereferenced through the API rather than assumed. They are
+  annotated tags, so a tag object's SHA is not the commit's, and the pair has
+  to be followed through:
+
+    v3.0.4  tag 28ab305  ->  commit 8a0cd65   the pin we had
+    v3.0.5  tag bf086da  ->  commit 88b7839   the pin we now have
+
+  So the old pin was genuinely v3.0.4's commit and the new one is genuinely
+  v3.0.5's, tagged by the maintainer on 2026-11-30.
+
+  src/util.ts and src/github.ts were read as diffs. dist/index.js, which is
+  the bundle that actually runs, was not: it is built and minified, and
+  reading it is not something this review can honestly claim to have done.
+  What remains trusted after all the checking is that 88b7839 is the commit
+  the maintainer tagged v3.0.5 - which is precisely what pinning a SHA is for,
+  since that commit can no longer change under us.
+
+  After the edit: one line differs from main, and the file is still 2830 bytes
+  because both SHAs are 40 characters and both comments six. Four 'uses:'
+  lines, four of them SHA-pinned, none pinned to a tag. The four is what makes
+  the zero mean anything - an earlier count in this session said three,
+  because the pattern missed the '- uses:' line that checkout sits on.
+
 --------------------------------------------------------------------------------
 (n/a)  -  2026-12-03  -  The source zip shipped whatever was in the folder
 --------------------------------------------------------------------------------
