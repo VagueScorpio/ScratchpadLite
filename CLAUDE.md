@@ -2,11 +2,10 @@
 
 A portable Windows word processor: C# / WPF / .NET 10, shipping as one
 self-contained `.exe`. Finished through Phase 10, which was the last one.
-`v1.17` is the newest release and `main` is at v1.18, committed on 2026-12-23
-and not tagged when this was written. There is no v1.12, v1.13 or v1.14 tag
-and there never will be: their work shipped inside v1.15, which is what that
+`v1.18` is the newest release, tagged and published on 2026-12-23. There is no
+v1.12, v1.13 or v1.14 tag and there never will be: their work shipped inside v1.15, which is what that
 entry in `CHANGELOG.txt` is for. `git tag` is the list — v1.10, v1.11, v1.15,
-v1.16, v1.17 — and it is shorter than the version history on purpose.
+v1.16, v1.17, v1.18 — and it is shorter than the version history on purpose.
 
 Do not trust this paragraph over `git tag` and `gh release list`. It was three
 releases out of date before anybody noticed, because every release updates

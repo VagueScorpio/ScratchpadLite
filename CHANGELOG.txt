@@ -117,6 +117,23 @@ How
   Idle working set 165.0 MB, private bytes 89.7 MB; exe 170.6 MB, windows zip
   69.5 MB with a 2 MB font bundle, source zip 0.9 MB. No hashes: these are local
   zips, not the ones a user would download.
+
+  Released 2026-12-23. These are the hashes of the published zips, downloaded
+  and hashed after the release. Workflow run 51489932288 from the v1.18 tag:
+
+    C3A79778C6F8C176D6537AC1DEFE4E3353C50065D9610A0E64D9E8AB3B9D2B32
+      ScratchpadLite-v1.18-windows-x64.zip, 74,618,642 bytes
+    643C0131EE5B9F13E21D0E5D709F0D0B870F4BA499A36999B05484D1BB2873C3
+      ScratchpadLite-v1.18.zip, 944,925 bytes
+
+  The runner reports 1,187 tests passing - 590 Core without the font fixtures
+  and 597 App - warm startup median 586 ms over runs 2-5, spread 578 to 602,
+  idle working set 138.8 MB and private bytes 53.3 MB, exe 170.6 MB, windows
+  zip 71.2 MB with no font bundle, source zip 0.9 MB over 232 files. Those are
+  a smoke test, not the budget check, which is still the figure above.
+
+  This was the first release through action-gh-release 3.0.5. It attached both
+  zips without help.
 --------------------------------------------------------------------------------
 (n/a)  -  2026-12-07  -  action-gh-release 3.0.5, and a diff nobody could read
 --------------------------------------------------------------------------------
