@@ -1,4 +1,4 @@
-﻿Scratchpad Lite - Changelog
+Scratchpad Lite - Changelog
 ===========================
 
 Every change gets a section with its version and date, and What / Why / How
@@ -8,6 +8,7 @@ underneath. Old entries are never removed.
 Contents
 --------
 
+  v1.18 2026-12-23  The fonts you use, at the top; Word opens files normally
   (n/a) 2026-12-07  action-gh-release 3.0.5, and a diff nobody could read
   (n/a) 2026-12-03  The source zip shipped whatever was in the folder
   v1.17 2026-12-02  Markdig 1.6.0, System.IO.Packaging 10.0.15
@@ -37,6 +38,85 @@ Contents
   v1.2  2026-11-08  Phase 2: fonts
   v1.1  2026-11-08  Phase 1: editor core
   v1.0  2026-11-08  Phase 0: skeleton and pipeline
+--------------------------------------------------------------------------------
+v1.18  -  2026-12-23  -  The fonts you use, at the top; Word opens files normally
+--------------------------------------------------------------------------------
+
+What
+  The font picker's list starts with the fonts the user picks. Four groups, in
+  this order: Recently used (the last eight), Commonly used (the six picked
+  most often that are not already under Recently used), Font folder, All fonts.
+  Both usage groups are remembered between launches, in data\font-usage.json.
+
+  Until there is a history, Commonly used is filled with the everyday fonts
+  this PC has: Calibri, Arial, Times New Roman and so on.
+
+  The font list now stays open the first time it is opened, and always opens
+  scrolled to the top.
+
+  A .docx saved by this program no longer opens in Word's Compatibility Mode.
+
+Why
+  The groups were asked for by the user, who had good reason not to know that
+  Recently used existed. It was kept in memory only, so it was empty at every
+  launch; and the rows were built on the first open and not again until the
+  font folder changed, so a font picked after that did not appear in it either.
+
+  Section 6.7 of the blueprint puts Font folder first. This order is the
+  user's request and replaces it. Do not put it back.
+
+  "Commonly used" can mean the fonts this user picks most or the fonts people
+  generally use. It is the first, topped up with the second, because the first
+  alone is an empty group on the day somebody installs the program.
+
+  The first-open fault was found by driving the built .exe, and it is in v1.17
+  as well: the list opened and shut again at once. The picker assigned a new
+  ItemsSource while its dropdown was opening. The style and size boxes, which
+  are filled in advance, stayed open under the same test. v1.17 also reopened
+  wherever it was last scrolled to, which would have hidden groups at the top.
+
+  Compatibility Mode was found in v1.16's hand check and left for a version of
+  its own. Word takes a file with no compatibilityMode setting for a Word 2007
+  one. DocxWriter wrote settings.xml only when embedding fonts, and did not
+  write that setting even then.
+
+How
+  FontUsage is new and holds both lists; FontRegistry no longer has one. It has
+  its own file rather than fields in settings.json because settings are read
+  before the first frame, and nothing may be added to that path. It is read
+  when the picker is first opened or a font first picked. It remembers 40
+  families, and a font needs two picks to count as common.
+
+  Arrowing down the list selects each font on the way past, so a pick is
+  counted when the list closes and only for the font settled on.
+
+  FontPicker keeps one list and one view for its whole life and refills them in
+  place. FillingTheListNeverSwapsTheBoxsSource holds that.
+
+  DocxWriter.WriteSettings writes settings.xml for every document, with
+  compatibilityMode 15, and embedTrueTypeFonts before it when there are fonts,
+  which is the schema's order. OpenXmlValidator passes both.
+
+  Checked in the published .exe, not only in tests: Word made a .docx, this
+  program opened it, Georgia was picked and headed Recently used, the file was
+  saved with File, Save, and the program was restarted with Georgia still
+  there. Word then opened the saved file and reported CompatibilityMode 15 with
+  the text intact. That is also the first file written by Word that this
+  program is recorded as opening; it held one line of text.
+
+  1,199 tests pass, 602 Core and 597 App, no warnings; 590 Core without the
+  font fixtures, measured.
+
+  Startup reads over budget and the cause is the PC, not this version. The gate
+  gave a warm median of 1070 ms over runs 2-5, spread 1042 to 1105, against the
+  1.0 s budget and v1.17's 715 ms on 2026-12-06. So v1.17 was run again beside
+  this one on the same afternoon, fourteen runs each, alternating: v1.17 median
+  1037 ms, 871 to 1141; v1.18 median 1052 ms, 875 to 1180. Worth measuring
+  again on a quieter day.
+
+  Idle working set 165.0 MB, private bytes 89.7 MB; exe 170.6 MB, windows zip
+  69.5 MB with a 2 MB font bundle, source zip 0.9 MB. No hashes: these are local
+  zips, not the ones a user would download.
 --------------------------------------------------------------------------------
 (n/a)  -  2026-12-07  -  action-gh-release 3.0.5, and a diff nobody could read
 --------------------------------------------------------------------------------

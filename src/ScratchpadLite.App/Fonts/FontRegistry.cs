@@ -66,8 +66,6 @@ internal static class FontRegistry
     /// </remarks>
     private static readonly Dictionary<Guid, Dictionary<string, FontFamily>> EmbeddedFamilies = [];
 
-    private static readonly List<string> RecentlyUsed = [];
-
     private static HashSet<string>? _windowsFamilies;
     private static FontIndex _index = new();
     private static FileSystemWatcher? _watcher;
@@ -525,53 +523,6 @@ internal static class FontRegistry
         lock (Gate)
         {
             return FolderFamilies.Keys.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase).ToList();
-        }
-    }
-
-    /// <summary>The last eight families used, newest first (Section 6.7).</summary>
-    internal static IReadOnlyList<string> Recent()
-    {
-        lock (Gate)
-        {
-            return RecentlyUsed.ToList();
-        }
-    }
-
-    /// <summary>
-    /// Empties the recent list. For a test that fills it, so the ten
-    /// <c>Font N</c> entries it adds do not sit in process-wide state for the
-    /// rest of the run (IA-196).
-    /// </summary>
-    /// <remarks>
-    /// Deliberately a method here rather than reflection in the test: the list
-    /// is <c>private static readonly</c> behind <see cref="Gate"/>, and a test
-    /// reaching past that would be a second way to mutate it with none of the
-    /// locking.
-    /// </remarks>
-    internal static void ForgetRecent()
-    {
-        lock (Gate)
-        {
-            RecentlyUsed.Clear();
-        }
-    }
-
-    internal static void NoteUsed(string familyName)
-    {
-        if (string.IsNullOrWhiteSpace(familyName))
-        {
-            return;
-        }
-
-        lock (Gate)
-        {
-            RecentlyUsed.RemoveAll(n => string.Equals(n, familyName, StringComparison.OrdinalIgnoreCase));
-            RecentlyUsed.Insert(0, familyName);
-
-            if (RecentlyUsed.Count > 8)
-            {
-                RecentlyUsed.RemoveRange(8, RecentlyUsed.Count - 8);
-            }
         }
     }
 

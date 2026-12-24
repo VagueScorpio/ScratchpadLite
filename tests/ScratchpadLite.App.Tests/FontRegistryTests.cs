@@ -209,53 +209,6 @@ public class FontRegistryTests
         Assert.Contains("Some Designer Font", missing);
     }
 
-    /// <remarks>
-    /// Clears up after itself (IA-196). This left ten <c>Font N</c> entries in
-    /// the registry's process-wide recent list for the rest of the run, which
-    /// is state no later test asked for and none of them could see the source
-    /// of.
-    /// </remarks>
-    [Fact]
-    public void RecentlyUsedKeepsTheLastEightNewestFirst()
-    {
-        FontRegistry.ForgetRecent();
-
-        try
-        {
-            foreach (var i in Enumerable.Range(1, 10))
-            {
-                FontRegistry.NoteUsed($"Font {i}");
-            }
-
-            var recent = FontRegistry.Recent();
-
-            Assert.Equal(8, recent.Count);
-            Assert.Equal("Font 10", recent[0]);
-            Assert.DoesNotContain("Font 1", recent);
-
-            // Using one again moves it to the front rather than adding it twice.
-            FontRegistry.NoteUsed("Font 5");
-            Assert.Equal("Font 5", FontRegistry.Recent()[0]);
-            Assert.Single(FontRegistry.Recent(), n => n == "Font 5");
-        }
-        finally
-        {
-            FontRegistry.ForgetRecent();
-        }
-    }
-
-    /// <summary>
-    /// IA-196's guard for the above: the recent list is shared, so a test that
-    /// fills it has to empty it.
-    /// </summary>
-    [Fact]
-    public void NoTestLeavesItsOwnFontsInTheRecentList()
-    {
-        Assert.DoesNotContain(
-            FontRegistry.Recent(),
-            n => n.StartsWith("Font ", System.StringComparison.Ordinal));
-    }
-
     /// <summary>
     /// Loads raw sfnt bytes through WPF and reports what it found.
     /// </summary>
@@ -390,23 +343,111 @@ public class FontPickerTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void TheListIsGroupedWithTheFontFolderFirst()
+    public void TheUsageGroupsComeFirstAndTheNewestPickLeads()
     {
-        var groups = AppHost.Run(() =>
+        FontUsageTests.WithEmptyUsage(() => AppHost.Run(() =>
+        {
+            var family = FontRegistry.AllFamilies[^1];
+            var picker = new FontPicker();
+
+            // Opened once before the pick: the rows used to be built on the
+            // first open and never again, so a font picked afterwards did not
+            // show up until the font folder changed.
+            picker.Prepare();
+            Assert.Equal("All fonts", picker.GroupNames()[^1]);
+            Assert.DoesNotContain("Recently used", picker.GroupNames());
+
+            FontUsage.Note(family);
+            picker.Prepare();
+
+            var expected = new[] { "Recently used", "Commonly used", "Font folder", "All fonts" };
+
+            // A group with nothing in it has no header, so what is asserted is
+            // the order of the ones that are there.
+            Assert.Equal(expected.Where(picker.GroupNames().Contains), picker.GroupNames());
+            Assert.Equal("Recently used", picker.GroupNames()[0]);
+            Assert.Equal([family], picker.NamesIn("Recently used"));
+            Assert.DoesNotContain(family, picker.NamesIn("Commonly used"));
+            Assert.Contains(family, picker.NamesIn("All fonts"));
+
+            return 0;
+        }));
+    }
+
+    [Fact]
+    public void FillingTheListNeverSwapsTheBoxsSource()
+    {
+        // Assigning ItemsSource while the dropdown was opening shut it again,
+        // so in every release up to v1.17 the first click on the font list did
+        // nothing visible. Seen in the built .exe rather than here: a popup
+        // needs a window on a screen, so what this holds is the cause.
+        FontUsageTests.WithEmptyUsage(() => AppHost.Run(() =>
         {
             var picker = new FontPicker();
-            picker.EnsureLoaded();
+            var source = picker.Box.ItemsSource;
 
-            return picker.GroupNames();
-        });
+            Assert.NotNull(source);
 
-        // "All fonts" always has rows; the other two only when there is
-        // something to put in them.
-        Assert.Contains("All fonts", groups);
+            picker.Prepare();
+            FontUsage.Note(FontRegistry.AllFamilies[0]);
+            picker.Prepare();
+            picker.Refresh();
 
-        if (groups.Contains("Font folder"))
+            Assert.Same(source, picker.Box.ItemsSource);
+
+            return 0;
+        }));
+    }
+
+    [Fact]
+    public void BringingTheListUpToDateLeavesWhatWasTypedAlone()
+    {
+        FontUsageTests.WithEmptyUsage(() => AppHost.Run(() =>
         {
-            Assert.Equal("Font folder", groups[0]);
-        }
+            var picker = new FontPicker();
+            picker.Prepare();
+            picker.Box.Text = "cour";
+
+            FontUsage.Note(FontRegistry.AllFamilies[0]);
+            picker.Prepare();
+
+            Assert.Equal("cour", picker.Box.Text);
+
+            return 0;
+        }));
+    }
+
+    [Fact]
+    public void ArrowingThroughTheListCountsOnlyTheFontSettledOn()
+    {
+        FontUsageTests.WithEmptyUsage(() => AppHost.Run(() =>
+        {
+            var picker = new FontPicker();
+            var chosen = new List<string>();
+            picker.FontChosen += (_, family) => chosen.Add(family);
+            picker.Prepare();
+
+            var rows = picker.Box.Items.OfType<FontPicker.FontEntry>()
+                .DistinctBy(r => r.Name).Take(3).ToList();
+
+            if (rows.Count < 3)
+            {
+                return 0;       // a machine with fewer than three fonts
+            }
+
+            foreach (var row in rows)
+            {
+                picker.Box.SelectedItem = row;
+            }
+
+            picker.Box.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.UIElement.LostFocusEvent));
+
+            // Each one was applied on the way past, which is the live preview;
+            // only the last was used.
+            Assert.Equal(rows.Select(r => r.Name), chosen);
+            Assert.Equal([rows[2].Name], FontUsage.Recent(_ => true));
+
+            return 0;
+        }));
     }
 }

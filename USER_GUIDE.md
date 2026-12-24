@@ -35,6 +35,7 @@ Everything the app writes goes in a `data/` folder next to the `.exe`:
 | `styles.json` | the paragraph styles, which you can edit |
 | `user-dictionary.lex` | words you added to the spell checker |
 | `recent-files.json` | the Open Recent list |
+| `font-usage.json` | which fonts you pick, for the top of the font list |
 | `session.json` | the files that were open last time, for Restore last session |
 | `font_cache/` | prepared copies of your fonts, and the font index |
 | `recovery/` | crash-recovery copies of open documents |
@@ -189,10 +190,18 @@ insert it, or select it and press Insert.
 ## Fonts
 
 The font picker shows every font Windows has, plus the bundled collection, plus
-anything you put in the `fonts/` folder next to the `.exe`. The list is in three
-groups — **Font folder** first, then **Recently used**, then **All fonts** —
-because a font you put there yourself is the one you are looking for.
+anything you put in the `fonts/` folder next to the `.exe`. The list is in four
+groups:
 
+- **Recently used** — the last eight fonts you picked, newest first.
+- **Commonly used** — the six you pick most often, leaving out any already under
+  Recently used. Until you have picked a few, it shows everyday fonts such as
+  Calibri and Arial.
+- **Font folder** — the fonts in `fonts/`.
+- **All fonts** — everything.
+
+The first two are remembered between launches. To start them again, close the
+app and delete `data/font-usage.json`.
 ### Adding your own fonts
 
 Drop font files into `fonts/`. Subfolders are fine. Zip files of fonts are fine.

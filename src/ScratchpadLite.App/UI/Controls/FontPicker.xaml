@@ -16,6 +16,7 @@
                   IsTextSearchEnabled="False"
                   ToolTip="Font"
                   DropDownOpened="OnDropDownOpened"
+                  DropDownClosed="OnDropDownClosed"
                   PreviewKeyDown="OnPreviewKeyDown"
                   LostFocus="OnLostFocus"
                   SelectionChanged="OnSelectionChanged">

@@ -249,6 +249,30 @@ public class DocxEmbeddingTests(ITestOutputHelper output)
         Assert.NotNull(settings!.Settings!.GetFirstChild<EmbedTrueTypeFonts>());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EveryDocumentSaysItIsForACurrentWord(bool withFonts)
+    {
+        // Without it Word takes the file for a Word 2007 one and opens it in
+        // Compatibility Mode. The settings part used to be written only when
+        // fonts were embedded, and never said this even then.
+        using var file = withFonts
+            ? Save(new EmbeddedFont("Nimbus Roman", FontFace.Regular, Font()))
+            : Save();
+
+        Validate(file);
+
+        using var package = WordprocessingDocument.Open(file, isEditable: false);
+        var settings = package.MainDocumentPart!.DocumentSettingsPart!.Settings!;
+        var mode = Assert.Single(settings.GetFirstChild<Compatibility>()!.Elements<CompatibilitySetting>());
+
+        Assert.Equal(CompatSettingNameValues.CompatibilityMode, mode.Name!.Value);
+        Assert.Equal("http://schemas.microsoft.com/office/word", mode.Uri!.Value);
+        Assert.Equal("15", mode.Val!.Value);
+        Assert.Equal(withFonts, settings.GetFirstChild<EmbedTrueTypeFonts>() is not null);
+    }
+
     [Fact]
     public void TheFourFacesAreWrittenInTheOrderTheSchemaDemands()
     {

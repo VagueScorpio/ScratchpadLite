@@ -60,6 +60,7 @@ internal static class DocxWriter
         main.Document = new Document(new Body());
 
         WriteStyles(main, styles);
+        WriteSettings(main, options);
         WriteEmbeddedFonts(main, options);
 
         var numbering = new NumberingState();
@@ -726,6 +727,41 @@ internal static class DocxWriter
     }
 
     /// <summary>
+    /// Writes <c>settings.xml</c>: which Word the document is for, and whether
+    /// it carries its fonts.
+    /// </summary>
+    /// <remarks>
+    /// Written for every document. A file with no <c>compatibilityMode</c> is
+    /// taken to be from Word 2007 and opens in Compatibility Mode, which is what
+    /// every .docx from this program did until v1.18. 15 is Word 2013 and every
+    /// version since.
+    /// <para>
+    /// The order is the schema's: <c>w:embedTrueTypeFonts</c> comes well before
+    /// <c>w:compat</c>.
+    /// </para>
+    /// </remarks>
+    private static void WriteSettings(MainDocumentPart main, WriteOptions options)
+    {
+        var settings = new WpSettings();
+
+        if (options.Fonts.Count > 0)
+        {
+            settings.AppendChild(new EmbedTrueTypeFonts { Val = OnOffValue.FromBoolean(true) });
+        }
+
+        settings.AppendChild(new Compatibility(new CompatibilitySetting
+        {
+            Name = CompatSettingNameValues.CompatibilityMode,
+            Uri = "http://schemas.microsoft.com/office/word",
+            Val = "15",
+        }));
+
+        var part = main.AddNewPart<DocumentSettingsPart>();
+        part.Settings = settings;
+        part.Settings.Save();
+    }
+
+    /// <summary>
     /// Writes the style sheet into the file (Section 7.2).
     /// </summary>
     /// <remarks>
@@ -745,7 +781,7 @@ internal static class DocxWriter
     /// lists them in any other order is invalid. And <c>settings.xml</c> has
     /// to say <c>w:embedTrueTypeFonts</c>, or Word reads the document, sees
     /// no instruction to embed, and drops every font part the next time it
-    /// saves.</para>
+    /// saves; <see cref="WriteSettings"/> does that half.</para>
     ///
     /// <para>Each face gets its own font key rather than one key for the
     /// document. That is what Word does, and it means a part lifted out of
@@ -758,10 +794,6 @@ internal static class DocxWriter
         {
             return;
         }
-
-        var settings = main.AddNewPart<DocumentSettingsPart>();
-        settings.Settings = new WpSettings(new EmbedTrueTypeFonts { Val = OnOffValue.FromBoolean(true) });
-        settings.Settings.Save();
 
         var table = main.AddNewPart<FontTablePart>();
         var fonts = new WpFonts();

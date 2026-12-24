@@ -199,9 +199,14 @@ wart on every Word document the program produces, and it is the first thing
 anybody has learned by actually opening one of these files in Word — which is
 the argument this section was already making.
 
-**Still not done:** the reading side. No file written by Word or LibreOffice
-has been opened by this program, which remains the wider gap. And nothing has
-touched LibreOffice or `.odt` by hand at all.
+**Fixed in v1.18**, and checked on 2026-12-23 with the published `.exe`: a file
+it saved reports `CompatibilityMode` 15 in Word. The same check opened a
+`.docx` that Word had made, with no warnings — but it held one line of plain
+text, so it says nothing about formatting.
+
+**Still not done:** the reading side with a real document. Nothing with
+formatting in it from Word, and nothing at all from LibreOffice, has been opened
+by this program, which remains the wider gap.
 
 ## 11. A .doc file
 
@@ -376,7 +381,7 @@ everything in it readable and runnable and stops anything new being made.
 
 ## What the suite covers
 
-`dotnet test ScratchpadLite.slnx` — **987 tests, 456 in Core and 531 in App**,
+`dotnet test ScratchpadLite.slnx` — **1,199 tests, 602 in Core and 597 in App**,
 all passing in Release for this build.
 
 The tests named in this document are the ones that bear on a checklist item.

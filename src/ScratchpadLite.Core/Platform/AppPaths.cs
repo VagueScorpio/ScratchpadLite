@@ -78,6 +78,7 @@ public static class AppPaths
     public static string SettingsFile => Path.Combine(DataDir, "settings.json");
     public static string StylesFile => Path.Combine(DataDir, "styles.json");
     public static string RecentFilesFile => Path.Combine(DataDir, "recent-files.json");
+    public static string FontUsageFile => Path.Combine(DataDir, "font-usage.json");
     public static string UserDictionaryFile => Path.Combine(DataDir, "user-dictionary.lex");
     public static string FontCacheDir => Path.Combine(DataDir, "font_cache");
     public static string FontIndexFile => Path.Combine(FontCacheDir, "index.json");

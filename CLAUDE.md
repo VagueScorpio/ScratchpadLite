@@ -2,8 +2,8 @@
 
 A portable Windows word processor: C# / WPF / .NET 10, shipping as one
 self-contained `.exe`. Finished through Phase 10, which was the last one.
-`v1.17` is the newest release and `main` is at v1.17, so there is nothing
-pushed-but-unreleased to catch up on. There is no v1.12, v1.13 or v1.14 tag
+`v1.17` is the newest release and `main` is at v1.18, committed on 2026-12-23
+and not tagged when this was written. There is no v1.12, v1.13 or v1.14 tag
 and there never will be: their work shipped inside v1.15, which is what that
 entry in `CHANGELOG.txt` is for. `git tag` is the list — v1.10, v1.11, v1.15,
 v1.16, v1.17 — and it is shorter than the version history on purpose.
@@ -197,7 +197,7 @@ test-only packages grouped into separate pull requests.
 ## Building and testing
 
 ```powershell
-dotnet test ScratchpadLite.slnx        # 1188 locally: 600 Core + 588 App
+dotnet test ScratchpadLite.slnx        # 1199 locally: 602 Core + 597 App
 ./build/build.ps1                      # publish, measure startup, both zips
 ./build/build.ps1 -SkipTests           # publish only
 ```
@@ -246,6 +246,11 @@ at a time and the fault was in the fit between two. Fixed in v1.16, with
 Add a format and you add it to that theory's list. Do not narrow
 `AtomicWrite`'s stream back to `Write` as an over-broad permission tidied up.
 
+**The font picker's groups are Recently used, Commonly used, Font folder, All
+fonts, by the user's request (v1.18).** Blueprint Section 6.7 puts Font folder
+first and is out of date on this. And `FontPicker` never assigns `ItemsSource`
+after its constructor: doing it while the dropdown opens shuts the dropdown.
+
 **A test never asserts something about the machine it runs on.** Resolving a
 system font *by name* needs the Windows font cache service, which a bare runner
 lacks; loading one from a file URI does not. A test that cannot get what it
@@ -269,10 +274,8 @@ higher number and conclude the twelve below are wrong.)
 
 - **Twelve `[Theory]` cases disappear** when the font fixtures are absent,
   because their data source yields nothing. These are the only ones that change
-  the total: **600 Core with fixtures, 588 without.** CI, which has no fixtures,
-  sees the lower number. (The App project also totals 588 as of v1.16. That is
-  a coincidence of two unrelated counts, not the same number twice — the
-  fixtures change nothing in the App project.)
+  the total: **602 Core with fixtures, 590 without.** CI, which has no fixtures,
+  sees the lower number.
 - **About twenty more test methods run and return early**, and still report as
   passed. They do not move the count at all, so no total will ever reveal them.
 

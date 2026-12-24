@@ -1,8 +1,9 @@
-using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Media;
 using ScratchpadLite.App.Fonts;
 using ScratchpadLite.Core.Platform;
 
@@ -17,15 +18,16 @@ namespace ScratchpadLite.App.UI.Controls;
 /// that during startup would spend the budget before the window appeared. The
 /// first open pays for it, and only once.
 /// <para>
-/// Three groups, in this order: the font folder (what the user put there on
-/// purpose), recently used, then everything. The font-folder group comes first
-/// because a font someone dropped in is the one they are looking for.
+/// Four groups, in this order: recently used, commonly used, the font folder,
+/// then everything. Section 6.7 put the font folder first; the user asked for
+/// the two usage groups above it in v1.18, so that order is deliberate.
 /// </para>
 /// </remarks>
 public partial class FontPicker : UserControl
 {
-    private const string FolderGroup = "Font folder";
     private const string RecentGroup = "Recently used";
+    private const string CommonGroup = "Commonly used";
+    private const string FolderGroup = "Font folder";
     private const string AllGroup = "All fonts";
 
     /// <summary>
@@ -34,11 +36,45 @@ public partial class FontPicker : UserControl
     /// </summary>
     private const string Sample = "文字 あ 가";
 
-    private List<FontEntry>? _entries;
+    /// <summary>
+    /// Every row; empty until the dropdown is first opened. One list for the
+    /// life of the picker, refilled in place, so that the box's ItemsSource is
+    /// never swapped while its dropdown is opening.
+    /// </summary>
+    private readonly List<FontEntry> _entries = [];
+
+    /// <summary>
+    /// <see cref="_entries"/>, grouped. The grouping has to be on the view
+    /// rather than done by hand, because that is what the combo box's
+    /// GroupStyle and the virtualizing panel both work from.
+    /// </summary>
+    private readonly ListCollectionView _view;
+
+    private bool _loaded;
+
+    /// <summary>
+    /// The font folder and "All fonts" rows. Kept apart from the usage rows,
+    /// which change with every pick when these do not.
+    /// </summary>
+    private List<FontEntry> _families = [];
+
+    /// <summary>The <see cref="FontUsage.Version"/> the rows were built from.</summary>
+    private int _usageVersion;
+
+    /// <summary>A font selected in the list and not yet counted as used.</summary>
+    private string? _picked;
+
     private bool _suppress;
     private string? _shown;
 
-    public FontPicker() => InitializeComponent();
+    public FontPicker()
+    {
+        InitializeComponent();
+
+        _view = new ListCollectionView(_entries);
+        _view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(FontEntry.Group)));
+        Box.ItemsSource = _view;
+    }
 
     /// <summary>Raised when the user picks or types a font family that exists.</summary>
     internal event EventHandler<string>? FontChosen;
@@ -83,7 +119,7 @@ public partial class FontPicker : UserControl
     /// </summary>
     internal void Refresh()
     {
-        if (_entries is null)
+        if (!_loaded)
         {
             return;        // never opened, so there is nothing to rebuild
         }
@@ -98,7 +134,7 @@ public partial class FontPicker : UserControl
     /// </summary>
     internal void EnsureLoaded()
     {
-        if (_entries is not null)
+        if (_loaded)
         {
             return;
         }
@@ -108,52 +144,81 @@ public partial class FontPicker : UserControl
         Build();
 
         Log.Info(
-            $"font picker: {_entries!.Count} rows built in {started.ElapsedMilliseconds} ms "
+            $"font picker: {_entries.Count} rows built in {started.ElapsedMilliseconds} ms "
             + $"(previews {(PreviewInOwnFont ? "on" : "off")})");
     }
 
     private void Build()
     {
         var folder = FontRegistry.FolderFamilyNames();
-        var recent = FontRegistry.Recent();
         var all = FontRegistry.AllFamilies;
 
-        var entries = new List<FontEntry>(folder.Count + recent.Count + all.Count);
+        _families = new List<FontEntry>(folder.Count + all.Count);
+        _families.AddRange(folder.Select(name => Row(name, FolderGroup)));
+        _families.AddRange(all.Select(name => Row(name, AllGroup)));
 
-        entries.AddRange(folder.Select(name => Row(name, FolderGroup)));
-        entries.AddRange(recent.Select(name => Row(name, RecentGroup)));
-        entries.AddRange(all.Select(name => Row(name, AllGroup)));
-
-        _entries = entries;
-        Apply(entries);
+        _loaded = true;
+        BuildUsage();
     }
 
+    /// <summary>
+    /// Puts the two usage groups on top of the family rows. Cheap enough to do
+    /// on opening the dropdown: a dozen rows, and the rest are reused.
+    /// </summary>
+    private void BuildUsage()
+    {
+        _usageVersion = FontUsage.Version;
+
+        _entries.Clear();
+        _entries.AddRange(FontUsage.Recent(FontRegistry.IsAvailable).Select(name => Row(name, RecentGroup)));
+        _entries.AddRange(FontUsage.Common(FontRegistry.IsAvailable).Select(name => Row(name, CommonGroup)));
+        _entries.AddRange(_families);
+
+        _view.Refresh();
+    }
     private FontEntry Row(string name, string group) =>
         new(name, group, PreviewInOwnFont, FontRegistry.HasLatinLetters(name));
 
-    /// <summary>
-    /// Puts the rows into the box as a grouped view. The grouping has to be on
-    /// the view rather than done by hand, because that is what the combo box's
-    /// GroupStyle and the virtualizing panel both work from.
-    /// </summary>
-    private void Apply(List<FontEntry> entries)
-    {
-        var source = new CollectionViewSource { Source = entries };
-        source.GroupDescriptions.Add(new PropertyGroupDescription(nameof(FontEntry.Group)));
-
-        Box.ItemsSource = source.View;
-    }
-
     /// <summary>The group headers now in the list, in order. For the tests.</summary>
     internal IReadOnlyList<string> GroupNames() =>
-        Box.ItemsSource is ICollectionView { Groups: { } groups }
+        _view.Groups is { } groups
             ? groups.OfType<CollectionViewGroup>().Select(g => g.Name?.ToString() ?? "").ToList()
             : [];
 
-    private void OnDropDownOpened(object sender, EventArgs e)
+    /// <summary>The names under one group header, in order. For the tests.</summary>
+    internal IReadOnlyList<string> NamesIn(string group) =>
+        _entries.Where(e => e.Group == group).Select(e => e.Name).ToList();
+
+    /// <summary>
+    /// Gets the list ready to be looked at: built if it never was, and with the
+    /// usage groups brought up to date if a font has been picked since.
+    /// </summary>
+    internal void Prepare()
     {
         EnsureLoaded();
 
+        if (_usageVersion == FontUsage.Version)
+        {
+            return;
+        }
+
+        // Swapping the rows must not disturb what is in the box, which may be
+        // half a name somebody is typing.
+        var text = Box.Text;
+        _suppress = true;
+        try
+        {
+            BuildUsage();
+            Box.Text = text;
+        }
+        finally
+        {
+            _suppress = false;
+        }
+    }
+
+    private void OnDropDownOpened(object sender, EventArgs e)
+    {
         // Whatever was typed last time is not a filter for this time.
         //
         // Filter was set while typing and never cleared, so after narrowing
@@ -163,13 +228,46 @@ public partial class FontPicker : UserControl
         // obvious way back. Cleared on open rather than on close, so that
         // however the drop-down was dismissed the list starts whole.
         ClearFilter();
+        Prepare();
+
+        // The list otherwise reopens wherever it was last scrolled to, which
+        // after picking a font from "All fonts" is nowhere near the groups at
+        // the top. After layout, because the rows may have just changed.
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, ScrollToTop);
+    }
+
+    private void ScrollToTop()
+    {
+        if (Box.Template?.FindName("PART_Popup", Box) is Popup { Child: { } child }
+            && FindScrollViewer(child) is { } scroller)
+        {
+            scroller.ScrollToTop();
+        }
+    }
+
+    private static ScrollViewer? FindScrollViewer(DependencyObject from)
+    {
+        if (from is ScrollViewer found)
+        {
+            return found;
+        }
+
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(from); i++)
+        {
+            if (FindScrollViewer(VisualTreeHelper.GetChild(from, i)) is { } inside)
+            {
+                return inside;
+            }
+        }
+
+        return null;
     }
 
     private void ClearFilter()
     {
-        if (Box.ItemsSource is ICollectionView view)
+        if (_view.Filter is not null)
         {
-            view.Filter = null;
+            _view.Filter = null;
         }
     }
 
@@ -177,8 +275,22 @@ public partial class FontPicker : UserControl
     {
         if (!_suppress && Box.SelectedItem is FontEntry entry)
         {
-            FontRegistry.NoteUsed(entry.Name);
+            // Remembered here and counted in CountPicked. Arrowing down the
+            // list selects every font on the way, and those were not used.
+            _picked = entry.Name;
             FontChosen?.Invoke(this, entry.Name);
+        }
+    }
+
+    private void OnDropDownClosed(object sender, EventArgs e) => CountPicked();
+
+    /// <summary>Counts the font the user settled on, once.</summary>
+    private void CountPicked()
+    {
+        if (_picked is { } name)
+        {
+            _picked = null;
+            FontUsage.Note(name);
         }
     }
 
@@ -204,27 +316,34 @@ public partial class FontPicker : UserControl
         }
     }
 
-    private void OnLostFocus(object sender, RoutedEventArgs e) => CommitTypedValue();
+    private void OnLostFocus(object sender, RoutedEventArgs e)
+    {
+        CommitTypedValue();
+
+        // A selection made with the list closed has no closing to wait for.
+        // With it open this is focus moving into the list, not a choice.
+        if (!Box.IsDropDownOpen)
+        {
+            CountPicked();
+        }
+    }
 
     /// <summary>Case-insensitive contains match (Section 6.7).</summary>
     private void Filter()
     {
-        if (_entries is null || !Box.IsDropDownOpen)
+        if (!_loaded || !Box.IsDropDownOpen)
         {
             return;
         }
 
         var text = Box.Text.Trim();
 
-        if (Box.ItemsSource is ICollectionView view)
-        {
-            // Filtering the view rather than rebuilding it keeps the groups and
-            // the virtualized rows in place.
-            view.Filter = text.Length == 0
-                ? null
-                : item => item is FontEntry entry
-                          && entry.Name.Contains(text, StringComparison.CurrentCultureIgnoreCase);
-        }
+        // Filtering the view rather than rebuilding it keeps the groups and
+        // the virtualized rows in place.
+        _view.Filter = text.Length == 0
+            ? null
+            : item => item is FontEntry entry
+                      && entry.Name.Contains(text, StringComparison.CurrentCultureIgnoreCase);
     }
 
     /// <summary>Applies the typed name if such a family exists.</summary>
@@ -246,7 +365,7 @@ public partial class FontPicker : UserControl
         // before the list has ever been built still works.
         if (FontRegistry.IsAvailable(typed))
         {
-            FontRegistry.NoteUsed(typed);
+            FontUsage.Note(typed);
             FontChosen?.Invoke(this, typed);
             return;
         }
