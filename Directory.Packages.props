@@ -29,9 +29,9 @@
 
   <ItemGroup>
     <!-- Test-only. Never reaches the .exe. -->
-    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageVersion Include="xunit" Version="2.9.3" />
-    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
 
     <!-- HELD AT 1.2.69 ON PURPOSE. This is the last Xunit.StaFact built against
          xunit v2, which is the line this solution is on.
